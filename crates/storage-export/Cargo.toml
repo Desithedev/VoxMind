@@ -1,0 +1,27 @@
+[package]
+name = "storage-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite WAL/FTS5 persistence, keyring secret storage, HMAC webhook outbox, and Markdown exporter"
+
+[dependencies]
+chrono = "0.4"
+core-types = { path = "../core-types" }
+hmac = "0.12"
+keyring = { version = "3", features = ["windows-native"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+
+[lints]
+workspace = true
