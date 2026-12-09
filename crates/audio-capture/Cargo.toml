@@ -8,6 +8,8 @@ description = "Dual-channel WASAPI audio capture, lock-free ring buffers, sonora
 [dependencies]
 core-types = { path = "../core-types" }
 rtrb = "0.3"
+rubato = "=0.16.2"
+sonora = "0.3"
 thiserror = "2"
 
 [lints]
