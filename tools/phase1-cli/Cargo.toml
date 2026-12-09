@@ -1,0 +1,29 @@
+[package]
+name = "phase1-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 1 CLI probe for dual-channel audio capture, stereo WAV replay, and local STT benchmarking"
+
+[lib]
+name = "phase1_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "call-agent-probe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+audio-capture = { path = "../../crates/audio-capture" }
+clap = { version = "4", features = ["derive"] }
+core-types = { path = "../../crates/core-types" }
+hound = "3.5"
+stt-engine = { path = "../../crates/stt-engine" }
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
