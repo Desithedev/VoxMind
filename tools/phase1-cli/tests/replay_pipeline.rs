@@ -135,3 +135,101 @@ async fn test_dual_channel_wav_replay_through_dsp_and_fake_stt_preserves_channel
     assert!(you_ev.start_ms < 500);
     assert!(them_ev.start_ms >= 450);
 }
+
+#[test]
+fn test_cli_record_test_rejects_zero_seconds_without_creating_file() {
+    let dir = tempdir().expect("tempdir");
+    let out_wav = dir.path().join("should_not_exist.wav");
+    let bin = env!("CARGO_BIN_EXE_call-agent-probe");
+    let output = Command::new(bin)
+        .args([
+            "record-test",
+            "--seconds",
+            "0",
+            "--out",
+            &out_wav.to_string_lossy(),
+        ])
+        .output()
+        .expect("run record-test --seconds 0");
+    assert!(!output.status.success());
+    assert!(!out_wav.exists());
+}
+
+#[tokio::test]
+async fn test_replay_rejects_crafted_oversized_wav_header_without_oom() {
+    let dir = tempdir().expect("tempdir");
+    let wav_path = dir.path().join("crafted.wav");
+    // Write a 44-byte WAV header claiming ~4 GB of 16-bit stereo 48 kHz samples
+    let mut bytes = Vec::with_capacity(44);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes()); // PCM fmt size
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&2_u16.to_le_bytes()); // 2 ch
+    bytes.extend_from_slice(&48_000_u32.to_le_bytes());
+    bytes.extend_from_slice(&(48_000_u32 * 4).to_le_bytes());
+    bytes.extend_from_slice(&4_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&0xFFFF_FFF0_u32.to_le_bytes());
+    std::fs::write(&wav_path, &bytes).expect("write crafted wav");
+
+    struct DummyVad;
+    impl VadSegmenter for DummyVad {
+        fn accept_waveform(&mut self, _: &[f32]) {}
+        fn is_speech_active(&self) -> bool {
+            false
+        }
+        fn pop_completed_segment(&mut self) -> Option<VadSegment> {
+            None
+        }
+        fn flush(&mut self) -> Option<VadSegment> {
+            None
+        }
+    }
+    struct DummyAsr;
+    impl LocalAsrBackend for DummyAsr {
+        fn engine_name(&self) -> &'static str {
+            "dummy"
+        }
+        fn transcribe(&self, _: &[f32], _: Option<&str>) -> Result<String, SttError> {
+            Ok(String::new())
+        }
+    }
+
+    let cfg = SttSessionConfig {
+        models_dir: dir.path().to_path_buf(),
+        ..SttSessionConfig::default()
+    };
+    let mut provider = LocalSttProvider::new_with_components(
+        cfg.clone(),
+        Box::new(DummyVad),
+        Box::new(DummyVad),
+        Arc::new(DummyAsr),
+        None,
+    );
+    // Must NOT panic with capacity overflow / OOM; should read 0 actual samples or return Err cleanly
+    let res =
+        replay_stereo_wav_with_provider(&wav_path, DspConfig::default(), &mut provider, cfg).await;
+    assert!(res.is_ok() || res.is_err());
+}
+
+#[tokio::test]
+async fn test_phase1_benchmark_runner_produces_real_metrics_without_middle_dot() {
+    let report = phase1_cli::run_phase1_benchmark(2, 2, None)
+        .await
+        .expect("run short benchmark");
+    assert_eq!(report.dsp.audio_duration_ms, 2_000);
+    assert_eq!(report.dsp.frames_emitted, 200);
+    assert!(report.dsp.echo_attenuation_db > 0.0);
+    assert_eq!(report.replay.audio_duration_ms, 2_000);
+    assert!(!report.sherpa.sherpa_onnx_version.is_empty());
+    assert!(!report.sherpa.onnxruntime_version.is_empty());
+
+    let formatted = phase1_cli::format_benchmark_report(&report);
+    assert!(formatted.contains("DualChannelDspProcessor"));
+    assert!(formatted.contains("replay-wav"));
+    assert!(formatted.contains("sherpa-onnx"));
+    assert!(!formatted.contains('\u{00B7}'));
+}

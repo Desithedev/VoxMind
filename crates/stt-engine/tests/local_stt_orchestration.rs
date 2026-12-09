@@ -335,3 +335,164 @@ async fn test_local_stt_hot_language_switch_flushes_active_segment() {
     assert_eq!(finals[0].language, "vi");
     assert_eq!(finals[1].language, "en");
 }
+
+#[tokio::test]
+async fn test_concurrent_same_channel_push_audio_preserves_event_ordering() {
+    use std::sync::Mutex;
+
+    struct DelayedBackend {
+        call_index: AtomicUsize,
+        order_log: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl LocalAsrBackend for DelayedBackend {
+        fn engine_name(&self) -> &'static str {
+            "delayed"
+        }
+
+        fn transcribe(&self, samples: &[f32], _: Option<&str>) -> Result<String, SttError> {
+            let idx = self.call_index.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            self.order_log.lock().expect("order_log lock").push(idx);
+            Ok(format!("utterance-{idx}-{}", samples.len()))
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let cfg = SttSessionConfig {
+        language: LanguageMode::Vietnamese,
+        vi_pipeline: VietnameseLocalPipeline::MitMoonshineStreaming,
+        models_dir: dir.path().to_path_buf(),
+        non_commercial_license_accepted: false,
+        partial_interval_ms: 5_000,
+        max_speech_duration_secs: 30,
+    };
+    let order_log = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(DelayedBackend {
+        call_index: AtomicUsize::new(0),
+        order_log: Arc::clone(&order_log),
+    });
+    let mut provider = LocalSttProvider::new_with_components(
+        cfg.clone(),
+        Box::new(ScriptedVad::new()),
+        Box::new(ScriptedVad::new()),
+        backend,
+        None,
+    );
+    let rx = provider.start("sess-order", cfg).await.expect("start");
+
+    let mut seg1 = vec![0.2_f32; 1_600];
+    seg1.extend(vec![0.0_f32; 160]);
+    let mut seg2 = vec![0.3_f32; 3_200];
+    seg2.extend(vec![0.0_f32; 160]);
+
+    let p = &provider;
+    let f1 = p.push_audio(SpeakerChannel::You, 0, &seg1);
+    let f2 = async {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        p.push_audio(SpeakerChannel::You, 200, &seg2).await
+    };
+    let (r1, r2) = tokio::join!(f1, f2);
+    r1.expect("push 1");
+    r2.expect("push 2");
+    provider.stop().await.expect("stop");
+
+    let events = drain_events(rx).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].text, "utterance-0-1600");
+    assert_eq!(events[1].text, "utterance-1-3200");
+    assert!(events[0].segment_id < events[1].segment_id);
+}
+
+#[tokio::test]
+async fn test_switch_language_enforces_license_gate_before_flushing_active_speech() {
+    let dir = tempdir().expect("tempdir");
+    let cfg = SttSessionConfig {
+        language: LanguageMode::English,
+        vi_pipeline: VietnameseLocalPipeline::OptInNonCommercialZipformerMoonshine,
+        models_dir: dir.path().to_path_buf(),
+        non_commercial_license_accepted: true,
+        partial_interval_ms: 5_000,
+        max_speech_duration_secs: 30,
+    };
+    let backend = Arc::new(SpyAsrBackend {
+        name: "whisper-small-en",
+        calls: AtomicUsize::new(0),
+        prefix: "en",
+    });
+    let mut provider = LocalSttProvider::new_with_components(
+        cfg.clone(),
+        Box::new(ScriptedVad::new()),
+        Box::new(ScriptedVad::new()),
+        backend.clone(),
+        None,
+    );
+    let _rx = provider.start("sess-lic", cfg).await.expect("start");
+    provider
+        .push_audio(SpeakerChannel::You, 0, &vec![0.2_f32; 1_600])
+        .await
+        .expect("push active speech");
+
+    // Revoke non-commercial acceptance via disallowed switch or check license rejection before flush:
+    // Here we test switching pipeline or starting with unaccepted license does not flush or load.
+    let err = provider
+        .switch_vi_pipeline(
+            VietnameseLocalPipeline::OptInNonCommercialZipformerMoonshine,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SttError::LicenseNotAccepted { .. }));
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        0,
+        "must not flush or decode active speech when license gate rejects switch"
+    );
+}
+
+#[test]
+fn test_ffi_wrappers_reject_empty_model_files_before_sherpa_onnx() {
+    let dir = tempdir().expect("tempdir");
+    let empty_vad = dir.path().join("silero_vad.onnx");
+    std::fs::write(&empty_vad, b"").expect("write empty vad");
+    let err = stt_engine::SherpaSileroVad::new(&empty_vad, 30).unwrap_err();
+    assert!(
+        matches!(err, SttError::ModelFileEmpty { .. }),
+        "expected ModelFileEmpty from SherpaSileroVad::new, got {err:?}"
+    );
+
+    let empty_enc = dir.path().join("encoder_model.onnx");
+    let empty_dec = dir.path().join("decoder_model_merged.onnx");
+    let empty_tok = dir.path().join("tokens.txt");
+    std::fs::write(&empty_enc, b"").expect("write empty enc");
+    std::fs::write(&empty_dec, b"nonempty").expect("write dec");
+    std::fs::write(&empty_tok, b"nonempty").expect("write tok");
+
+    let moon_err = stt_engine::SherpaMoonshineV2Backend::new(
+        &empty_enc,
+        &empty_dec,
+        &empty_tok,
+        "moonshine",
+        1,
+    )
+    .unwrap_err();
+    assert!(matches!(moon_err, SttError::ModelFileEmpty { .. }));
+
+    let whisper_err =
+        stt_engine::SherpaWhisperBackend::new(&empty_enc, &empty_dec, &empty_tok, "en", "whisp", 1)
+            .unwrap_err();
+    assert!(matches!(whisper_err, SttError::ModelFileEmpty { .. }));
+
+    let zip_err = stt_engine::SherpaZipformerStreamingBackend::new(
+        &empty_enc, &empty_dec, &empty_dec, &empty_tok, "zip", 1,
+    )
+    .unwrap_err();
+    assert!(matches!(zip_err, SttError::ModelFileEmpty { .. }));
+
+    // Interior NUL path must return typed InvalidModelPath instead of CString panic inside sherpa-onnx
+    let nul_path = std::path::PathBuf::from("bad\0silero.onnx");
+    let nul_err = stt_engine::SherpaSileroVad::new(&nul_path, 30).unwrap_err();
+    assert!(matches!(nul_err, SttError::InvalidModelPath { .. }));
+}

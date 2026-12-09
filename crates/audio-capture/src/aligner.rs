@@ -85,7 +85,7 @@ impl ClockAligner {
             .min(self.them_resampler.available_10ms_frames());
         let expected_additional =
             usize::try_from(expected_frames.saturating_sub(self.emitted_frames)).unwrap_or(0);
-        let mut out = Vec::with_capacity(ready_pairs.max(expected_additional));
+        let mut out = Vec::with_capacity(ready_pairs.max(expected_additional).min(16_384));
 
         // 1. Emit every pair where both channels produced real samples.
         while self.you_resampler.available_10ms_frames() > 0

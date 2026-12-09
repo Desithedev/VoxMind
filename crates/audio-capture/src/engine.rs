@@ -177,38 +177,50 @@ impl DspLoopState {
         )?;
 
         for frame in frames {
-            if let Some(rec) = self.recorder.as_ref() {
-                let _ = rec.try_push_frame(&frame);
-            }
-
-            self.you_meter_window.extend_from_slice(&frame.you_48khz);
-            self.them_meter_window.extend_from_slice(&frame.them_48khz);
-            self.frames_since_meter += 1;
-
-            if self.frames_since_meter >= METER_WINDOW_FRAMES {
-                let _ = self.meter_tx.try_send(build_meter_reading(
-                    SpeakerChannel::You,
-                    &self.you_meter_window,
-                    frame.timestamp_ms,
-                ));
-                let _ = self.meter_tx.try_send(build_meter_reading(
-                    SpeakerChannel::Them,
-                    &self.them_meter_window,
-                    frame.timestamp_ms,
-                ));
-                self.you_meter_window.clear();
-                self.them_meter_window.clear();
-                self.frames_since_meter = 0;
-            }
-
-            let _ = self.audio_tx.try_send(AudioPipelineFrame {
-                timestamp_ms: frame.timestamp_ms,
-                you_16khz: frame.you_16khz.to_vec(),
-                them_16khz: frame.them_16khz.to_vec(),
-            });
+            self.emit_frame(frame);
         }
 
         Ok(())
+    }
+
+    fn flush_and_emit(&mut self) -> Result<(), AudioError> {
+        let frames = self.dsp.flush()?;
+        for frame in frames {
+            self.emit_frame(frame);
+        }
+        Ok(())
+    }
+
+    fn emit_frame(&mut self, frame: crate::dsp::AlignedFramePair) {
+        if let Some(rec) = self.recorder.as_ref() {
+            let _ = rec.try_push_frame(&frame);
+        }
+
+        self.you_meter_window.extend_from_slice(&frame.you_48khz);
+        self.them_meter_window.extend_from_slice(&frame.them_48khz);
+        self.frames_since_meter += 1;
+
+        if self.frames_since_meter >= METER_WINDOW_FRAMES {
+            let _ = self.meter_tx.try_send(build_meter_reading(
+                SpeakerChannel::You,
+                &self.you_meter_window,
+                frame.timestamp_ms,
+            ));
+            let _ = self.meter_tx.try_send(build_meter_reading(
+                SpeakerChannel::Them,
+                &self.them_meter_window,
+                frame.timestamp_ms,
+            ));
+            self.you_meter_window.clear();
+            self.them_meter_window.clear();
+            self.frames_since_meter = 0;
+        }
+
+        let _ = self.audio_tx.try_send(AudioPipelineFrame {
+            timestamp_ms: frame.timestamp_ms,
+            you_16khz: frame.you_16khz.to_vec(),
+            them_16khz: frame.them_16khz.to_vec(),
+        });
     }
 }
 
@@ -251,7 +263,9 @@ fn run_dsp_loop(
     // Drain any final queued samples produced right before stop_flag was raised.
     if run_result.is_ok() {
         let elapsed_ms = u64::try_from(start_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-        run_result = state.process_and_emit(elapsed_ms);
+        run_result = state
+            .process_and_emit(elapsed_ms)
+            .and_then(|()| state.flush_and_emit());
     }
 
     let wav_dropped_frames = match state.recorder.take() {

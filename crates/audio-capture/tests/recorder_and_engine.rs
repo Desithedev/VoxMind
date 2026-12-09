@@ -97,3 +97,12 @@ async fn test_capture_engine_end_to_end_with_mock_backend() {
     assert_eq!(stats.you_dropped_samples, 0);
     assert!(wav_path.exists());
 }
+
+#[test]
+fn test_wav_recorder_rejects_empty_and_directory_paths() {
+    let dir = tempdir().expect("tempdir");
+    assert!(StereoWavRecorder::start(std::path::Path::new(""), 8).is_err());
+    assert!(StereoWavRecorder::start(std::path::Path::new("."), 8).is_err());
+    assert!(StereoWavRecorder::start(dir.path(), 8).is_err());
+    assert!(StereoWavRecorder::start(&dir.path().join("valid.wav"), 0).is_err());
+}

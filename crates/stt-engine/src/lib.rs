@@ -12,8 +12,8 @@ pub mod vad;
 
 #[doc(inline)]
 pub use backend::{
-    LocalAsrBackend, SherpaMoonshineV2Backend, SherpaWhisperBackend,
-    SherpaZipformerStreamingBackend,
+    onnxruntime_version, sherpa_onnx_version, LocalAsrBackend, SherpaMoonshineV2Backend,
+    SherpaWhisperBackend, SherpaZipformerStreamingBackend,
 };
 #[doc(inline)]
 pub use error::SttError;

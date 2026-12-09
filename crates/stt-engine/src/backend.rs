@@ -317,8 +317,15 @@ impl LocalAsrBackend for SherpaZipformerStreamingBackend {
         if samples_16khz.is_empty() {
             return Ok(String::new());
         }
+        if samples_16khz.len() > i32::MAX as usize {
+            return Err(SttError::DecodeFailed(
+                "audio buffer exceeds sherpa-onnx FFI sample limit".to_string(),
+            ));
+        }
         let stream = self.recognizer.create_stream();
-        stream.accept_waveform(16_000, samples_16khz);
+        with_sanitized_waveform(samples_16khz, |clean| {
+            stream.accept_waveform(16_000, clean);
+        });
         stream.input_finished();
         while self.recognizer.is_ready(&stream) {
             self.recognizer.decode(&stream);
@@ -337,8 +344,15 @@ fn decode_offline_recognizer(
     if samples_16khz.is_empty() {
         return Ok(String::new());
     }
+    if samples_16khz.len() > i32::MAX as usize {
+        return Err(SttError::DecodeFailed(
+            "audio buffer exceeds sherpa-onnx FFI sample limit".to_string(),
+        ));
+    }
     let stream = recognizer.create_stream();
-    stream.accept_waveform(16_000, samples_16khz);
+    with_sanitized_waveform(samples_16khz, |clean| {
+        stream.accept_waveform(16_000, clean);
+    });
     recognizer.decode(&stream);
     let result = stream.get_result().ok_or_else(|| {
         SttError::DecodeFailed("offline recognizer returned no result".to_string())
@@ -346,13 +360,55 @@ fn decode_offline_recognizer(
     Ok(result.text.trim().to_string())
 }
 
-fn require_file_string(path: &Path) -> Result<String, SttError> {
+pub(crate) fn with_sanitized_waveform<R>(samples: &[f32], f: impl FnOnce(&[f32]) -> R) -> R {
+    if samples.iter().all(|s| s.is_finite()) {
+        f(samples)
+    } else {
+        let sanitized: Vec<f32> = samples
+            .iter()
+            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .collect();
+        f(&sanitized)
+    }
+}
+
+pub(crate) fn require_file_string(path: &Path) -> Result<String, SttError> {
+    let path_str = path.to_str().ok_or_else(|| SttError::InvalidModelPath {
+        path: path.to_path_buf(),
+        reason: "model path is not valid UTF-8".to_string(),
+    })?;
+    if path_str.contains('\0') {
+        return Err(SttError::InvalidModelPath {
+            path: path.to_path_buf(),
+            reason: "model path contains interior NUL byte".to_string(),
+        });
+    }
     if !path.is_file() {
         return Err(SttError::ModelFileMissing {
             path: path.to_path_buf(),
         });
     }
-    Ok(path.to_string_lossy().into_owned())
+    let metadata = std::fs::metadata(path).map_err(|_| SttError::ModelFileMissing {
+        path: path.to_path_buf(),
+    })?;
+    if metadata.len() == 0 {
+        return Err(SttError::ModelFileEmpty {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(path_str.to_owned())
+}
+
+/// Returns the native `sherpa-onnx` library version string loaded from the shared library.
+#[must_use]
+pub fn sherpa_onnx_version() -> &'static str {
+    sherpa_onnx::version()
+}
+
+/// Returns the native ONNX Runtime version string loaded via `sherpa-onnx`.
+#[must_use]
+pub fn onnxruntime_version() -> &'static str {
+    sherpa_onnx::onnxruntime_version()
 }
 
 #[cfg(test)]

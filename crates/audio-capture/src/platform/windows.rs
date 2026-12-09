@@ -6,8 +6,8 @@ use std::thread::{self, JoinHandle};
 
 use core_types::AudioDeviceInfo;
 use wasapi::{
-    initialize_mta, AudioCaptureClient, AudioClient, Device, DeviceEnumerator, Direction, Handle,
-    SampleType, StreamMode, WasapiError, WaveFormat,
+    initialize_mta, AudioCaptureClient, AudioClient, BufferInfo, Device, DeviceEnumerator,
+    Direction, Handle, SampleType, StreamMode, WasapiError, WaveFormat,
 };
 
 use crate::backend::{AudioCaptureBackend, AudioStreamFormat, CaptureHandles};
@@ -247,6 +247,12 @@ fn run_capture_thread(
         }
     };
     let bits_per_sample = wave_fmt.get_bitspersample();
+    let valid_bits = wave_fmt.get_validbitspersample();
+    let valid_bits_per_sample = if valid_bits == 0 {
+        bits_per_sample
+    } else {
+        valid_bits
+    };
     let channels = usize::from(wave_fmt.get_nchannels());
     let block_align = wave_fmt.get_blockalign() as usize;
     let stream_format = AudioStreamFormat {
@@ -254,10 +260,14 @@ fn run_capture_thread(
         channels: wave_fmt.get_nchannels(),
     };
 
-    if block_align == 0 || channels == 0 {
-        let _ = ready_tx.send(Err(AudioError::StreamInitFailed(
-            "WASAPI reported zero block alignment or channels".to_string(),
-        )));
+    if let Err(err) = validate_capture_format(
+        sample_type,
+        bits_per_sample,
+        valid_bits_per_sample,
+        channels,
+        block_align,
+    ) {
+        let _ = ready_tx.send(Err(err));
         return;
     }
 
@@ -272,16 +282,29 @@ fn run_capture_thread(
     };
 
     // Pre-allocate packet read and float conversion buffers outside the real-time loop.
-    let capacity_frames = buffer_frames.max(4096);
+    let capacity_frames = buffer_frames.max(8192);
+    let Some(raw_byte_cap) = capacity_frames.checked_mul(block_align) else {
+        let _ = ready_tx.send(Err(AudioError::StreamInitFailed(
+            "WASAPI buffer byte capacity overflow".to_string(),
+        )));
+        return;
+    };
+    let Some(f32_cap) = capacity_frames.checked_mul(channels) else {
+        let _ = ready_tx.send(Err(AudioError::StreamInitFailed(
+            "WASAPI sample scratch capacity overflow".to_string(),
+        )));
+        return;
+    };
     let mut buffers = CaptureLoopBuffers {
-        raw_bytes: vec![0_u8; capacity_frames * block_align],
-        f32_scratch: Vec::<f32>::with_capacity(capacity_frames * channels),
+        raw_bytes: vec![0_u8; raw_byte_cap],
+        f32_scratch: Vec::<f32>::with_capacity(f32_cap),
     };
     let params = CaptureLoopParams {
         block_align,
         channels,
         sample_type,
         bits_per_sample,
+        valid_bits_per_sample,
     };
 
     if let Err(err) = audio_client.start_stream() {
@@ -303,6 +326,9 @@ fn run_capture_thread(
     );
 
     let _ = audio_client.stop_stream();
+    drop(capture_client);
+    drop(event_handle);
+    drop(audio_client);
 }
 
 struct CaptureLoopBuffers {
@@ -316,6 +342,7 @@ struct CaptureLoopParams {
     channels: usize,
     sample_type: SampleType,
     bits_per_sample: u16,
+    valid_bits_per_sample: u16,
 }
 
 fn init_wasapi_client(
@@ -401,8 +428,73 @@ fn init_wasapi_client(
     Ok((audio_client, capture_client, event_handle, wave_fmt))
 }
 
-fn capture_loop(
-    capture_client: &AudioCaptureClient,
+trait PacketReader {
+    fn next_packet_frames(&self) -> Result<Option<u32>, WasapiError>;
+    fn read_packet(&self, buf: &mut [u8]) -> Result<(u32, BufferInfo), WasapiError>;
+}
+
+impl PacketReader for AudioCaptureClient {
+    fn next_packet_frames(&self) -> Result<Option<u32>, WasapiError> {
+        self.get_next_packet_size()
+    }
+
+    fn read_packet(&self, buf: &mut [u8]) -> Result<(u32, BufferInfo), WasapiError> {
+        self.read_from_device(buf)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainControl {
+    Continue,
+    StopStream,
+}
+
+fn validate_capture_format(
+    sample_type: SampleType,
+    bits_per_sample: u16,
+    valid_bits_per_sample: u16,
+    channels: usize,
+    block_align: usize,
+) -> Result<(), AudioError> {
+    if channels == 0 || block_align == 0 {
+        return Err(AudioError::StreamInitFailed(
+            "WASAPI reported zero block alignment or channels".to_string(),
+        ));
+    }
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    if !bits_per_sample.is_multiple_of(8)
+        || bytes_per_sample == 0
+        || channels.checked_mul(bytes_per_sample) != Some(block_align)
+    {
+        return Err(AudioError::StreamInitFailed(format!(
+            "inconsistent WASAPI block_align={block_align} for channels={channels}, bits={bits_per_sample}"
+        )));
+    }
+    let supported = matches!(
+        (sample_type, bits_per_sample, valid_bits_per_sample),
+        (SampleType::Float, 32 | 64, _)
+            | (SampleType::Int, 8 | 16 | 24, _)
+            | (SampleType::Int, 32, 0 | 24 | 32)
+    );
+    if !supported {
+        return Err(AudioError::StreamInitFailed(format!(
+            "unsupported WASAPI format: {sample_type:?} {valid_bits_per_sample}/{bits_per_sample} bits"
+        )));
+    }
+    Ok(())
+}
+
+fn is_fatal_stream_error(err: &WasapiError) -> bool {
+    // Device disconnect/invalidation, audio service shutdown, or invalidated resources
+    // return HRESULT errors via WasapiError::Windows; retrying forever would spin.
+    matches!(
+        err,
+        WasapiError::Windows(_) | WasapiError::ClientNotInit | WasapiError::UnsupportedFormat
+    )
+}
+
+fn capture_loop<R: PacketReader>(
+    capture_client: &R,
     event_handle: Option<&Handle>,
     stop_flag: &AtomicBool,
     producer: &mut AudioRingProducer,
@@ -422,52 +514,79 @@ fn capture_loop(
             break;
         }
 
-        loop {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-
-            let next_frames = match capture_client.get_next_packet_size() {
-                Ok(Some(frames)) => frames as usize,
-                Ok(None) | Err(_) => break,
-            };
-            if next_frames == 0 {
-                break;
-            }
-
-            let needed_bytes = next_frames * params.block_align;
-            if needed_bytes > buffers.raw_bytes.len() {
-                break;
-            }
-
-            let Ok((frames_read, info)) =
-                capture_client.read_from_device(&mut buffers.raw_bytes[..needed_bytes])
-            else {
-                break;
-            };
-            if frames_read == 0 {
-                break;
-            }
-
-            let sample_count = frames_read as usize * params.channels;
-            if sample_count > buffers.f32_scratch.capacity() {
-                break;
-            }
-
-            buffers.f32_scratch.clear();
-            if info.flags.silent {
-                buffers.f32_scratch.resize(sample_count, 0.0);
-            } else {
-                decode_pcm_bytes_into(
-                    &buffers.raw_bytes[..frames_read as usize * params.block_align],
-                    params.sample_type,
-                    params.bits_per_sample,
-                    &mut buffers.f32_scratch,
-                );
-            }
-
-            let _ = producer.push_slice_lossy(&buffers.f32_scratch);
+        if drain_available_packets(capture_client, stop_flag, producer, buffers, params)
+            == DrainControl::StopStream
+        {
+            break;
         }
+    }
+}
+
+fn drain_available_packets<R: PacketReader>(
+    capture_client: &R,
+    stop_flag: &AtomicBool,
+    producer: &mut AudioRingProducer,
+    buffers: &mut CaptureLoopBuffers,
+    params: CaptureLoopParams,
+) -> DrainControl {
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return DrainControl::StopStream;
+        }
+
+        let next_frames = match capture_client.next_packet_frames() {
+            Ok(Some(frames)) => frames as usize,
+            Ok(None) => return DrainControl::Continue,
+            Err(err) if is_fatal_stream_error(&err) => return DrainControl::StopStream,
+            Err(_) => return DrainControl::Continue,
+        };
+        if next_frames == 0 {
+            return DrainControl::Continue;
+        }
+
+        let Some(needed_bytes) = next_frames.checked_mul(params.block_align) else {
+            return DrainControl::StopStream;
+        };
+        if needed_bytes > buffers.raw_bytes.len() {
+            // Packet exceeds pre-allocated shared buffer without allocating inside the loop;
+            // exit cleanly rather than wedging on the same oversized packet forever.
+            return DrainControl::StopStream;
+        }
+
+        let (frames_read, info) =
+            match capture_client.read_packet(&mut buffers.raw_bytes[..needed_bytes]) {
+                Ok(packet) => packet,
+                Err(err) if is_fatal_stream_error(&err) => return DrainControl::StopStream,
+                Err(_) => return DrainControl::Continue,
+            };
+        if frames_read == 0 {
+            return DrainControl::Continue;
+        }
+
+        let Some(sample_count) = (frames_read as usize).checked_mul(params.channels) else {
+            return DrainControl::StopStream;
+        };
+        let Some(bytes_read) = (frames_read as usize).checked_mul(params.block_align) else {
+            return DrainControl::StopStream;
+        };
+        if sample_count > buffers.f32_scratch.capacity() || bytes_read > buffers.raw_bytes.len() {
+            return DrainControl::StopStream;
+        }
+
+        buffers.f32_scratch.clear();
+        if info.flags.silent {
+            buffers.f32_scratch.resize(sample_count, 0.0);
+        } else {
+            decode_pcm_bytes_into(
+                &buffers.raw_bytes[..bytes_read],
+                params.sample_type,
+                params.bits_per_sample,
+                params.valid_bits_per_sample,
+                &mut buffers.f32_scratch,
+            );
+        }
+
+        let _ = producer.push_slice_lossy(&buffers.f32_scratch);
     }
 }
 
@@ -475,22 +594,38 @@ fn decode_pcm_bytes_into(
     bytes: &[u8],
     sample_type: SampleType,
     bits_per_sample: u16,
+    valid_bits_per_sample: u16,
     out: &mut Vec<f32>,
 ) {
-    match (sample_type, bits_per_sample) {
-        (SampleType::Float, 32) => {
+    match (sample_type, bits_per_sample, valid_bits_per_sample) {
+        (SampleType::Float, 32, _) => {
             for &chunk in bytes.as_chunks::<4>().0 {
                 let sample = f32::from_le_bytes(chunk);
                 out.push(if sample.is_finite() { sample } else { 0.0 });
             }
         }
-        (SampleType::Int, 16) => {
+        (SampleType::Float, 64, _) => {
+            for &chunk in bytes.as_chunks::<8>().0 {
+                let sample = f64::from_le_bytes(chunk);
+                out.push(if sample.is_finite() {
+                    sample as f32
+                } else {
+                    0.0
+                });
+            }
+        }
+        (SampleType::Int, 8, _) => {
+            for &byte in bytes {
+                out.push((f32::from(byte) - 128.0) / 128.0);
+            }
+        }
+        (SampleType::Int, 16, _) => {
             for &chunk in bytes.as_chunks::<2>().0 {
                 let sample = i16::from_le_bytes(chunk);
                 out.push(f32::from(sample) / 32_768.0);
             }
         }
-        (SampleType::Int, 24) => {
+        (SampleType::Int, 24, _) => {
             for &chunk in bytes.as_chunks::<3>().0 {
                 let signed = (i32::from(chunk[2] as i8) << 16)
                     | (i32::from(chunk[1]) << 8)
@@ -498,7 +633,14 @@ fn decode_pcm_bytes_into(
                 out.push(signed as f32 / 8_388_608.0);
             }
         }
-        (SampleType::Int, 32) => {
+        (SampleType::Int, 32, 24) => {
+            // WASAPI WAVEFORMATEXTENSIBLE 24-in-32 stores valid 24-bit signed audio in MSBs.
+            for &chunk in bytes.as_chunks::<4>().0 {
+                let raw = i32::from_le_bytes(chunk) >> 8;
+                out.push(raw as f32 / 8_388_608.0);
+            }
+        }
+        (SampleType::Int, 32, _) => {
             for &chunk in bytes.as_chunks::<4>().0 {
                 let sample = i32::from_le_bytes(chunk);
                 out.push((sample as f64 / 2_147_483_648.0) as f32);
@@ -510,7 +652,178 @@ fn decode_pcm_bytes_into(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
+    use crate::ring::create_audio_ring;
+
     use super::*;
+
+    struct ScriptedPacketReader {
+        steps: std::cell::RefCell<VecDeque<Result<Vec<u8>, WasapiError>>>,
+        silent: bool,
+        reads: std::cell::Cell<usize>,
+        block_align: usize,
+    }
+
+    impl PacketReader for ScriptedPacketReader {
+        fn next_packet_frames(&self) -> Result<Option<u32>, WasapiError> {
+            let steps = self.steps.borrow();
+            match steps.front() {
+                None => Ok(None),
+                Some(Err(err)) => Err(clone_wasapi_error(err)),
+                Some(Ok(bytes)) => Ok(Some((bytes.len() / self.block_align) as u32)),
+            }
+        }
+
+        fn read_packet(&self, buf: &mut [u8]) -> Result<(u32, BufferInfo), WasapiError> {
+            self.reads.set(self.reads.get() + 1);
+            let step = self
+                .steps
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()))?;
+            let len = step.len();
+            if buf.len() < len {
+                return Err(WasapiError::DataLengthTooShort {
+                    received: buf.len(),
+                    expected: len,
+                });
+            }
+            buf[..len].copy_from_slice(&step);
+            let mut info = BufferInfo::none();
+            info.flags.silent = self.silent;
+            Ok(((len / self.block_align) as u32, info))
+        }
+    }
+
+    fn clone_wasapi_error(err: &WasapiError) -> WasapiError {
+        match err {
+            WasapiError::Windows(w) => WasapiError::Windows(w.clone()),
+            WasapiError::EventTimeout => WasapiError::EventTimeout,
+            WasapiError::ClientNotInit => WasapiError::ClientNotInit,
+            _ => WasapiError::UnsupportedFormat,
+        }
+    }
+
+    #[test]
+    fn decode_pcm_supports_8_16_24_packed_24_in_32_32_int_float_and_6ch() {
+        let mut out = Vec::with_capacity(32);
+
+        // 16-bit PCM: -32768 -> -1.0, +16384 -> +0.5
+        out.clear();
+        let mut b16 = Vec::new();
+        b16.extend_from_slice(&i16::MIN.to_le_bytes());
+        b16.extend_from_slice(&16_384_i16.to_le_bytes());
+        decode_pcm_bytes_into(&b16, SampleType::Int, 16, 16, &mut out);
+        assert!((out[0] + 1.0).abs() < 1e-6);
+        assert!((out[1] - 0.5).abs() < 1e-6);
+
+        // 24-bit packed PCM: -8388608 -> -1.0, +4194304 -> +0.5
+        out.clear();
+        let b24 = [0x00_u8, 0x00, 0x80, 0x00, 0x00, 0x40];
+        decode_pcm_bytes_into(&b24, SampleType::Int, 24, 24, &mut out);
+        assert!((out[0] + 1.0).abs() < 1e-6);
+        assert!((out[1] - 0.5).abs() < 1e-6);
+
+        // 24-in-32 padded PCM (noisy LSB padding ignored cleanly)
+        out.clear();
+        let b24_in_32 = [0x55_u8, 0x00, 0x00, 0x40]; // MSB 24 bits = +0x400000 = +0.5
+        decode_pcm_bytes_into(&b24_in_32, SampleType::Int, 32, 24, &mut out);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+
+        // 32-bit int PCM
+        out.clear();
+        let mut b32i = Vec::new();
+        b32i.extend_from_slice(&i32::MIN.to_le_bytes());
+        b32i.extend_from_slice(&1_073_741_824_i32.to_le_bytes());
+        decode_pcm_bytes_into(&b32i, SampleType::Int, 32, 32, &mut out);
+        assert!((out[0] + 1.0).abs() < 1e-6);
+        assert!((out[1] - 0.5).abs() < 1e-6);
+
+        // 32-bit float PCM (including NaN sanitization + 6 channels)
+        out.clear();
+        let mut b6ch = Vec::new();
+        for s in [0.1_f32, -0.2, 0.3, f32::NAN, 0.5, -0.6] {
+            b6ch.extend_from_slice(&s.to_le_bytes());
+        }
+        decode_pcm_bytes_into(&b6ch, SampleType::Float, 32, 32, &mut out);
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[3], 0.0);
+        assert!((out[5] + 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn validate_capture_format_rejects_mismatched_block_align_or_unsupported_bits() {
+        assert!(validate_capture_format(SampleType::Float, 32, 32, 6, 24).is_ok());
+        assert!(validate_capture_format(SampleType::Int, 32, 24, 2, 8).is_ok());
+        assert!(validate_capture_format(SampleType::Int, 24, 24, 2, 6).is_ok());
+        assert!(validate_capture_format(SampleType::Int, 16, 16, 1, 2).is_ok());
+        assert!(validate_capture_format(SampleType::Int, 16, 16, 2, 2).is_err());
+        assert!(validate_capture_format(SampleType::Int, 12, 12, 2, 3).is_err());
+        assert!(validate_capture_format(SampleType::Float, 32, 32, 0, 0).is_err());
+    }
+
+    #[test]
+    fn drain_packets_exits_gracefully_on_device_invalidation_without_heap_alloc() {
+        let (mut producer, mut consumer) = create_audio_ring(1024);
+        let stop_flag = AtomicBool::new(false);
+        let params = CaptureLoopParams {
+            block_align: 24, // 6 channels * 32-bit float
+            channels: 6,
+            sample_type: SampleType::Float,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 32,
+        };
+        let mut buffers = CaptureLoopBuffers {
+            raw_bytes: vec![0_u8; 64 * params.block_align],
+            f32_scratch: Vec::with_capacity(64 * params.channels),
+        };
+        let raw_ptr_before = buffers.raw_bytes.as_ptr();
+        let scratch_cap_before = buffers.f32_scratch.capacity();
+
+        let mut pkt = Vec::new();
+        for s in [0.25_f32, 0.25, 0.25, 0.25, 0.25, 0.25] {
+            pkt.extend_from_slice(&s.to_le_bytes());
+        }
+        let invalidated = WasapiError::ClientNotInit;
+        let reader = ScriptedPacketReader {
+            steps: std::cell::RefCell::new(VecDeque::from([Ok(pkt), Err(invalidated)])),
+            silent: false,
+            reads: std::cell::Cell::new(0),
+            block_align: params.block_align,
+        };
+
+        let control =
+            drain_available_packets(&reader, &stop_flag, &mut producer, &mut buffers, params);
+        assert_eq!(control, DrainControl::StopStream);
+        assert_eq!(reader.reads.get(), 1);
+        assert_eq!(buffers.raw_bytes.as_ptr(), raw_ptr_before);
+        assert_eq!(buffers.f32_scratch.capacity(), scratch_cap_before);
+
+        let mut popped = Vec::new();
+        assert_eq!(consumer.pop_into(&mut popped, 64), 6);
+
+        // Silent packets push zeroed frames without allocation
+        let silent_reader = ScriptedPacketReader {
+            steps: std::cell::RefCell::new(VecDeque::from([Ok(vec![0xAA_u8; 24])])),
+            silent: true,
+            reads: std::cell::Cell::new(0),
+            block_align: params.block_align,
+        };
+        let silent_ctrl = drain_available_packets(
+            &silent_reader,
+            &stop_flag,
+            &mut producer,
+            &mut buffers,
+            params,
+        );
+        assert_eq!(silent_ctrl, DrainControl::Continue);
+        assert_eq!(buffers.raw_bytes.as_ptr(), raw_ptr_before);
+        assert_eq!(buffers.f32_scratch.capacity(), scratch_cap_before);
+        popped.clear();
+        assert_eq!(consumer.pop_into(&mut popped, 64), 6);
+        assert!(popped.iter().all(|&s| s == 0.0));
+    }
 
     #[test]
     #[ignore = "requires physical or virtual Windows audio devices"]

@@ -2,6 +2,14 @@
 
 #![warn(missing_docs)]
 
+pub mod benchmark;
+
+#[doc(inline)]
+pub use benchmark::{
+    format_benchmark_report, run_phase1_benchmark, DspBenchmarkMetrics, Phase1BenchmarkReport,
+    ReplayBenchmarkMetrics, SherpaDllBenchmarkMetrics,
+};
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -109,6 +117,8 @@ fn write_manifest_section(
             let status = match validate_model_dir(entry, dir, true) {
                 Ok(_) => "READY",
                 Err(SttError::ModelFileMissing { .. }) => "MISSING",
+                Err(SttError::ModelFileEmpty { .. }) => "EMPTY_FILE",
+                Err(SttError::InvalidModelPath { .. }) => "INVALID_PATH",
                 Err(SttError::ModelChecksumMismatch { .. }) => "BAD_CHECKSUM",
                 Err(_) => "ERROR",
             };
@@ -158,6 +168,25 @@ pub fn format_transcript_line(event: &TranscriptEvent) -> String {
     )
 }
 
+/// Validates that an output WAV file path is non-empty, has a file name, and is not a directory.
+///
+/// # Errors
+///
+/// Returns an error if `path` is empty, lacks a file name, or points to an existing directory.
+pub fn validate_output_wav_path(path: &Path) -> Result<()> {
+    ensure!(
+        !path.as_os_str().is_empty() && path.file_name().is_some(),
+        "invalid output WAV file path: {}",
+        path.display()
+    );
+    ensure!(
+        !path.is_dir(),
+        "output WAV path points to an existing directory: {}",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Formats the benchmark summary table for a completed [`ReplayReport`].
 #[must_use]
 pub fn format_replay_summary(report: &ReplayReport) -> String {
@@ -194,6 +223,22 @@ pub async fn replay_stereo_wav_with_provider(
     provider: &mut dyn TranscriptionProvider,
     session_cfg: SttSessionConfig,
 ) -> Result<ReplayReport> {
+    let (report, _) =
+        replay_stereo_wav_with_timings(wav_path, dsp_cfg, provider, session_cfg).await?;
+    Ok(report)
+}
+
+pub(crate) struct ReplayTimings {
+    pub(crate) push_latencies_ns: Vec<u64>,
+    pub(crate) inference_latencies_us: Vec<u64>,
+}
+
+pub(crate) async fn replay_stereo_wav_with_timings(
+    wav_path: &Path,
+    dsp_cfg: DspConfig,
+    provider: &mut dyn TranscriptionProvider,
+    session_cfg: SttSessionConfig,
+) -> Result<(ReplayReport, ReplayTimings)> {
     let (sample_rate, you_samples, them_samples) = read_stereo_wav(wav_path)?;
     let total_frames = you_samples.len();
     let audio_duration_ms = (total_frames as u64).saturating_mul(1_000) / u64::from(sample_rate);
@@ -223,7 +268,9 @@ pub async fn replay_stereo_wav_with_provider(
         event_rx,
         events: Vec::new(),
         inference_latencies_ms: Vec::new(),
+        inference_latencies_us: Vec::new(),
         push_latencies_ms: Vec::new(),
+        push_latencies_ns: Vec::new(),
     };
 
     let mut offset = 0usize;
@@ -260,6 +307,10 @@ pub async fn replay_stereo_wav_with_provider(
         )
         .context("DSP tail flush failed during WAV replay")?;
     collector.push_frames(&flush_frames).await?;
+    let dsp_tail = dsp
+        .flush()
+        .context("DSP final flush failed during WAV replay")?;
+    collector.push_frames(&dsp_tail).await?;
     collector.finish().await?;
 
     backend.stop_capture();
@@ -279,14 +330,20 @@ pub async fn replay_stereo_wav_with_provider(
     let median_latency_ms = percentile_ms(latency_samples, 50);
     let p95_latency_ms = percentile_ms(latency_samples, 95);
 
-    Ok(ReplayReport {
-        events: collector.events,
-        audio_duration_ms,
-        wall_time_ms,
-        rtf,
-        median_latency_ms,
-        p95_latency_ms,
-    })
+    Ok((
+        ReplayReport {
+            events: collector.events,
+            audio_duration_ms,
+            wall_time_ms,
+            rtf,
+            median_latency_ms,
+            p95_latency_ms,
+        },
+        ReplayTimings {
+            push_latencies_ns: collector.push_latencies_ns,
+            inference_latencies_us: collector.inference_latencies_us,
+        },
+    ))
 }
 
 struct ReplayCollector<'a> {
@@ -294,7 +351,9 @@ struct ReplayCollector<'a> {
     event_rx: mpsc::Receiver<TranscriptEvent>,
     events: Vec<TranscriptEvent>,
     inference_latencies_ms: Vec<u64>,
+    inference_latencies_us: Vec<u64>,
     push_latencies_ms: Vec<u64>,
+    push_latencies_ns: Vec<u64>,
 }
 
 impl ReplayCollector<'_> {
@@ -321,9 +380,14 @@ impl ReplayCollector<'_> {
             .await
             .with_context(|| format!("failed to push {:?} audio at {timestamp_ms} ms", channel))?;
         self.drain_available();
-        let elapsed_ms = duration_to_ms(start.elapsed());
+        let elapsed = start.elapsed();
+        let elapsed_ms = duration_to_ms(elapsed);
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.push_latencies_ns.push(elapsed_ns);
         if self.events.len() > before {
             self.inference_latencies_ms.push(elapsed_ms);
+            self.inference_latencies_us.push(elapsed_us);
         } else {
             self.push_latencies_ms.push(elapsed_ms);
         }
@@ -343,8 +407,11 @@ impl ReplayCollector<'_> {
             self.events.push(ev);
         }
         if self.events.len() > before_stop {
+            let stop_elapsed = stop_start.elapsed();
             self.inference_latencies_ms
-                .push(duration_to_ms(stop_start.elapsed()));
+                .push(duration_to_ms(stop_elapsed));
+            self.inference_latencies_us
+                .push(u64::try_from(stop_elapsed.as_micros()).unwrap_or(u64::MAX));
         }
         Ok(())
     }
@@ -362,8 +429,15 @@ fn read_stereo_wav(wav_path: &Path) -> Result<(u32, Vec<f32>, Vec<f32>)> {
     let spec = reader.spec();
     validate_stereo_spec(wav_path, spec)?;
 
+    let file_len_bytes = std::fs::metadata(wav_path)
+        .with_context(|| format!("failed to inspect WAV file {}", wav_path.display()))?
+        .len();
+    let bytes_per_sample = u64::from(spec.bits_per_sample.div_ceil(8)).max(1);
+    let bytes_per_stereo_frame = bytes_per_sample.saturating_mul(2);
+    let max_frames_in_file =
+        usize::try_from(file_len_bytes / bytes_per_stereo_frame).unwrap_or(usize::MAX);
     let total_samples = usize::try_from(reader.len()).unwrap_or(0);
-    let per_channel_cap = total_samples / 2;
+    let per_channel_cap = (total_samples / 2).min(max_frames_in_file);
     let mut you = Vec::with_capacity(per_channel_cap);
     let mut them = Vec::with_capacity(per_channel_cap);
 

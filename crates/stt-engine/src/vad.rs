@@ -5,6 +5,7 @@ use std::path::Path;
 
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
+use crate::backend::{require_file_string, with_sanitized_waveform};
 use crate::error::SttError;
 
 /// Completed speech segment produced by a [`VadSegmenter`].
@@ -48,22 +49,20 @@ impl SherpaSileroVad {
     /// # Errors
     ///
     /// Returns:
+    /// - [`SttError::InvalidModelPath`] if `model_path` is not valid UTF-8 or contains NUL
     /// - [`SttError::ModelFileMissing`] if `model_path` does not exist on disk
+    /// - [`SttError::ModelFileEmpty`] if `model_path` is 0 bytes
     /// - [`SttError::EngineInitFailed`] if `sherpa-onnx` rejects the model or config
     pub fn new(model_path: &Path, max_speech_duration_secs: u32) -> Result<Self, SttError> {
-        if !model_path.is_file() {
-            return Err(SttError::ModelFileMissing {
-                path: model_path.to_path_buf(),
-            });
-        }
+        let model_str = require_file_string(model_path)?;
 
         let max_speech_secs =
-            f32::from(u16::try_from(max_speech_duration_secs.max(1)).unwrap_or(30));
+            f32::from(u16::try_from(max_speech_duration_secs.max(1)).unwrap_or(u16::MAX));
         let buffer_secs = max_speech_secs.max(30.0);
 
         let config = VadModelConfig {
             silero_vad: SileroVadModelConfig {
-                model: Some(model_path.to_string_lossy().into_owned()),
+                model: Some(model_str),
                 threshold: 0.5,
                 min_silence_duration: 0.45,
                 min_speech_duration: 0.25,
@@ -102,9 +101,14 @@ impl SherpaSileroVad {
 
 impl VadSegmenter for SherpaSileroVad {
     fn accept_waveform(&mut self, samples_16khz: &[f32]) {
-        if !samples_16khz.is_empty() {
-            self.detector.accept_waveform(samples_16khz);
+        if samples_16khz.is_empty() {
+            return;
         }
+        with_sanitized_waveform(samples_16khz, |clean| {
+            for chunk in clean.chunks(i32::MAX as usize) {
+                self.detector.accept_waveform(chunk);
+            }
+        });
     }
 
     fn is_speech_active(&self) -> bool {

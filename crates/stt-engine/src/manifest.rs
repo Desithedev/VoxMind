@@ -3,7 +3,7 @@
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -230,13 +230,16 @@ pub fn find_manifest_entry(model_id: &str) -> Option<ModelManifestEntry> {
         .find(|entry| entry.id == model_id)
 }
 
-/// Validates that every required file for `entry` exists under `<models_dir>/<entry.id>/`
-/// and optionally checks SHA-256 digests when `verify_checksum` is `true` and a digest is pinned.
+/// Validates that every required file for `entry` exists under `<models_dir>/<entry.id>/`,
+/// is non-empty, stays strictly inside `models_dir` without path traversal, and optionally checks
+/// SHA-256 digests when `verify_checksum` is `true` and a digest is pinned.
 ///
 /// # Errors
 ///
 /// Returns:
+/// - [`SttError::InvalidModelPath`] if `entry.id`, any `relative_path`, or a symlink resolves outside `models_dir`
 /// - [`SttError::ModelFileMissing`] if any required file does not exist or cannot be opened
+/// - [`SttError::ModelFileEmpty`] if any required file has length 0 bytes
 /// - [`SttError::ModelChecksumMismatch`] if `verify_checksum` is `true`, a file specifies an
 ///   expected SHA-256 digest, and the on-disk file digest differs
 pub fn validate_model_dir(
@@ -244,11 +247,45 @@ pub fn validate_model_dir(
     models_dir: &Path,
     verify_checksum: bool,
 ) -> Result<PathBuf, SttError> {
+    validate_manifest_id(&entry.id)?;
+    for file in &entry.files {
+        validate_relative_model_path(&file.relative_path)?;
+    }
+
     let model_dir = models_dir.join(&entry.id);
+    let canon_models_dir = std::fs::canonicalize(models_dir).ok();
+    if let (Some(base_canon), Ok(dir_canon)) =
+        (&canon_models_dir, std::fs::canonicalize(&model_dir))
+    {
+        if !dir_canon.starts_with(base_canon) {
+            return Err(SttError::InvalidModelPath {
+                path: model_dir,
+                reason: "model directory resolves outside models root".to_string(),
+            });
+        }
+    }
+
     for file in &entry.files {
         let path = model_dir.join(&file.relative_path);
         if !path.is_file() {
             return Err(SttError::ModelFileMissing { path });
+        }
+
+        if let Some(base_canon) = &canon_models_dir {
+            let file_canon = std::fs::canonicalize(&path)
+                .map_err(|_| SttError::ModelFileMissing { path: path.clone() })?;
+            if !file_canon.starts_with(base_canon) {
+                return Err(SttError::InvalidModelPath {
+                    path,
+                    reason: "model file resolves outside models root".to_string(),
+                });
+            }
+        }
+
+        let metadata = std::fs::metadata(&path)
+            .map_err(|_| SttError::ModelFileMissing { path: path.clone() })?;
+        if metadata.len() == 0 {
+            return Err(SttError::ModelFileEmpty { path });
         }
 
         if verify_checksum {
@@ -266,6 +303,75 @@ pub fn validate_model_dir(
     }
 
     Ok(model_dir)
+}
+
+fn validate_manifest_id(id: &str) -> Result<(), SttError> {
+    if id.is_empty() {
+        return Err(SttError::InvalidModelPath {
+            path: PathBuf::from(id),
+            reason: "model id must not be empty".to_string(),
+        });
+    }
+    if id.contains('\0') || id.contains(':') || id.contains('/') || id.contains('\\') {
+        return Err(SttError::InvalidModelPath {
+            path: PathBuf::from(id),
+            reason: "model id contains forbidden path or separator characters".to_string(),
+        });
+    }
+    let path = Path::new(id);
+    if path.is_absolute() {
+        return Err(SttError::InvalidModelPath {
+            path: path.to_path_buf(),
+            reason: "model id must be a single relative directory name".to_string(),
+        });
+    }
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(SttError::InvalidModelPath {
+            path: path.to_path_buf(),
+            reason: "model id must be a single normal path component".to_string(),
+        }),
+    }
+}
+
+fn validate_relative_model_path(relative_path: &str) -> Result<(), SttError> {
+    if relative_path.is_empty() {
+        return Err(SttError::InvalidModelPath {
+            path: PathBuf::from(relative_path),
+            reason: "model file relative_path must not be empty".to_string(),
+        });
+    }
+    if relative_path.contains('\0') || relative_path.contains(':') {
+        return Err(SttError::InvalidModelPath {
+            path: PathBuf::from(relative_path),
+            reason: "model file relative_path contains forbidden characters".to_string(),
+        });
+    }
+    let path = Path::new(relative_path);
+    if path.is_absolute() {
+        return Err(SttError::InvalidModelPath {
+            path: path.to_path_buf(),
+            reason: "model file relative_path must be relative".to_string(),
+        });
+    }
+    let mut count = 0usize;
+    for component in path.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(SttError::InvalidModelPath {
+                path: path.to_path_buf(),
+                reason: "model file relative_path contains non-normal path component".to_string(),
+            });
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err(SttError::InvalidModelPath {
+            path: path.to_path_buf(),
+            reason: "model file relative_path has no components".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, SttError> {
@@ -365,5 +471,90 @@ mod tests {
             SttError::ModelChecksumMismatch { .. }
         ));
         assert!(validate_model_dir(&entry, dir.path(), false).is_ok());
+    }
+
+    #[test]
+    fn validate_model_dir_rejects_path_traversal_and_empty_files() {
+        let dir = tempdir().expect("tempdir");
+        let outside_file = dir.path().join("secret.onnx");
+        fs::write(&outside_file, b"outside-secret").expect("write outside");
+
+        let make_entry = |id: &str, rel: &str| ModelManifestEntry {
+            id: id.to_string(),
+            display_name: "Traversal".to_string(),
+            license: ModelLicense::Mit,
+            is_opt_in_non_commercial: false,
+            description: "Traversal test".to_string(),
+            approx_size_bytes: 16,
+            source_repo: "test/repo".to_string(),
+            files: vec![ModelFileSpec {
+                relative_path: rel.to_string(),
+                sha256: None,
+            }],
+        };
+
+        let models_root = dir.path().join("models");
+        fs::create_dir_all(&models_root).expect("mkdir models");
+
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "foo/../bar",
+            "foo/bar",
+            "foo\\bar",
+            "/abs",
+            "\\abs",
+            "C:\\Windows",
+            "C:relative",
+            "\\\\server\\share",
+            "bad:stream",
+            "bad\0id",
+        ] {
+            let err = validate_model_dir(&make_entry(bad_id, "model.onnx"), &models_root, false)
+                .unwrap_err();
+            assert!(
+                matches!(err, SttError::InvalidModelPath { .. }),
+                "expected InvalidModelPath for id {bad_id:?}, got {err:?}"
+            );
+        }
+
+        for bad_rel in [
+            "",
+            ".",
+            "..",
+            "../secret.onnx",
+            "sub/../../secret.onnx",
+            "./model.onnx",
+            "/etc/passwd",
+            "\\Windows\\System32",
+            "C:\\secret.onnx",
+            "C:secret.onnx",
+            "\\\\server\\share\\model.onnx",
+            "model.onnx:ads",
+            "bad\0.onnx",
+        ] {
+            let err = validate_model_dir(&make_entry("valid-model", bad_rel), &models_root, false)
+                .unwrap_err();
+            assert!(
+                matches!(err, SttError::InvalidModelPath { .. }),
+                "expected InvalidModelPath for relative_path {bad_rel:?}, got {err:?}"
+            );
+        }
+
+        let empty_dir = models_root.join("empty-model");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty-model");
+        fs::write(empty_dir.join("model.onnx"), b"").expect("write 0-byte file");
+        let empty_err = validate_model_dir(
+            &make_entry("empty-model", "model.onnx"),
+            &models_root,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(empty_err, SttError::ModelFileEmpty { .. }),
+            "expected ModelFileEmpty for 0-byte file, got {empty_err:?}"
+        );
     }
 }

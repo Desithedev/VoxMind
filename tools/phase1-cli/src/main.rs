@@ -19,8 +19,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use core_types::AudioDeviceInfo;
 use core_types::{LanguageMode, VietnameseLocalPipeline};
 use phase1_cli::{
-    format_manifest_with_status, format_replay_summary, format_transcript_line,
-    replay_stereo_wav_with_provider,
+    format_benchmark_report, format_manifest_with_status, format_replay_summary,
+    format_transcript_line, replay_stereo_wav_with_provider, run_phase1_benchmark,
+    validate_output_wav_path,
 };
 use stt_engine::{LocalSttProvider, SttSessionConfig};
 
@@ -41,8 +42,8 @@ enum Commands {
     Devices,
     /// Records dual-channel audio (`Left = You`, `Right = Them`) through DSP to a stereo WAV file.
     RecordTest {
-        /// Recording duration in seconds.
-        #[arg(long)]
+        /// Recording duration in seconds (1..=86400).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86_400))]
         seconds: u64,
         /// Output stereo WAV path.
         #[arg(long)]
@@ -83,6 +84,18 @@ enum Commands {
         /// Optional local models root directory to check file readiness.
         #[arg(long)]
         models_dir: Option<PathBuf>,
+    },
+    /// Runs reproducible Phase 1 DSP, replay-wav + LocalSttProvider, and sherpa-onnx benchmarks.
+    Benchmark {
+        /// Simulated duration in seconds for the dual-channel AEC3 DSP benchmark.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=600))]
+        dsp_seconds: u64,
+        /// Simulated duration in seconds for the replay-wav + LocalSttProvider benchmark.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=600))]
+        replay_seconds: u64,
+        /// Optional path to `silero_vad.onnx` for benchmarking real Silero VAD throughput.
+        #[arg(long)]
+        silero_vad_model: Option<PathBuf>,
     },
 }
 
@@ -169,6 +182,18 @@ async fn main() -> Result<()> {
             print!("{}", format_manifest_with_status(models_dir.as_deref()));
             Ok(())
         }
+        Commands::Benchmark {
+            dsp_seconds,
+            replay_seconds,
+            silero_vad_model,
+        } => {
+            let report =
+                run_phase1_benchmark(dsp_seconds, replay_seconds, silero_vad_model.as_deref())
+                    .await
+                    .context("Phase 1 benchmark failed")?;
+            print!("{}", format_benchmark_report(&report));
+            Ok(())
+        }
     }
 }
 
@@ -223,6 +248,7 @@ async fn run_record_test(
     output_device: Option<&str>,
 ) -> Result<()> {
     ensure!(seconds > 0, "--seconds must be at least 1");
+    validate_output_wav_path(&out)?;
 
     let dsp_cfg = DspConfig {
         headphone_mode: headphone,
@@ -304,6 +330,12 @@ async fn run_replay_wav(
     accept_non_commercial: bool,
     headphone: bool,
 ) -> Result<()> {
+    anyhow::ensure!(wav.is_file(), "WAV file not found: {}", wav.display());
+    anyhow::ensure!(
+        models_dir.is_dir(),
+        "models directory not found: {}",
+        models_dir.display()
+    );
     let session_cfg = SttSessionConfig {
         language: lang.into(),
         vi_pipeline: pipeline.into(),
@@ -379,5 +411,37 @@ mod tests {
         assert!(
             Cli::try_parse_from(["call-agent-probe", "manifest", "--models-dir", "models"]).is_ok()
         );
+        assert!(Cli::try_parse_from(["call-agent-probe", "benchmark"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "call-agent-probe",
+            "benchmark",
+            "--dsp-seconds",
+            "60",
+            "--replay-seconds",
+            "30",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn cli_rejects_zero_and_excessive_record_test_seconds() {
+        assert!(Cli::try_parse_from([
+            "call-agent-probe",
+            "record-test",
+            "--seconds",
+            "0",
+            "--out",
+            "scratch.wav",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "call-agent-probe",
+            "record-test",
+            "--seconds",
+            "999999999",
+            "--out",
+            "scratch.wav",
+        ])
+        .is_err());
     }
 }

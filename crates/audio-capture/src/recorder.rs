@@ -41,6 +41,12 @@ impl StereoWavRecorder {
                 "WAV recorder queue capacity must be at least 1".to_string(),
             ));
         }
+        if path.as_os_str().is_empty() || path.file_name().is_none() || path.is_dir() {
+            return Err(AudioError::RecorderFailed(format!(
+                "invalid output WAV path: {}",
+                path.display()
+            )));
+        }
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {

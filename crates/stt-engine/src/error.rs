@@ -21,6 +21,22 @@ pub enum SttError {
         path: PathBuf,
     },
 
+    /// Manifest identifier or relative model path attempted directory traversal or used an invalid path.
+    #[error("invalid model path {}: {reason}", path.display())]
+    InvalidModelPath {
+        /// Offending model path or identifier.
+        path: PathBuf,
+        /// Explanation of why the path was rejected.
+        reason: String,
+    },
+
+    /// Required model artifact exists on disk but is empty (0 bytes).
+    #[error("model file is empty (0 bytes): {}", path.display())]
+    ModelFileEmpty {
+        /// Path of the empty model artifact.
+        path: PathBuf,
+    },
+
     /// Model artifact SHA-256 checksum did not match the manifest value.
     #[error(
         "model checksum mismatch at {}: expected {expected}, got {actual}",
