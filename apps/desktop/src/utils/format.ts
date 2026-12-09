@@ -1,0 +1,77 @@
+import type { AudioMeterReading, SessionState, SpeakerChannel } from "../bindings";
+
+/** Formats elapsed or relative milliseconds into `MM:SS` or `HH:MM:SS`. */
+export function formatDurationMs(ms: number): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  if (hours > 0) {
+    return `${hours}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+/** Formats Unix epoch milliseconds using Vietnamese locale date-time formatting. */
+export function formatDateTime(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) {
+    return "--";
+  }
+  return new Intl.DateTimeFormat("vi-VN", {
+    dateStyle: "short",
+    timeStyle: "short",
+  }).format(new Date(epochMs));
+}
+
+/** Formats byte counts into readable MB/GB sizes. */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 MB";
+  }
+  const gb = 1024 * 1024 * 1024;
+  if (bytes >= gb) {
+    return `${(bytes / gb).toFixed(2)} GB`;
+  }
+  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
+}
+
+/** Converts an RMS reading into a perceptually scaled 0-100 meter percentage. */
+export function meterPercent(reading: AudioMeterReading | null): number {
+  const rms = reading?.rms ?? 0;
+  if (!Number.isFinite(rms) || rms <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.round(Math.sqrt(rms) * 140));
+}
+
+/** Returns a concise Vietnamese label for the dual-channel speaker identity. */
+export function speakerLabel(channel: SpeakerChannel): string {
+  return channel === "you" ? "Bạn" : "Họ";
+}
+
+/** Returns a readable Vietnamese status label for session lifecycle states. */
+export function sessionStateLabel(state: SessionState | undefined): string {
+  switch (state) {
+    case "idle":
+      return "Sẵn sàng";
+    case "pre_call_ready":
+      return "Chuẩn bị cuộc gọi";
+    case "recording":
+      return "Đang ghi trực tiếp";
+    case "paused":
+      return "Đang tạm dừng";
+    case "finalizing":
+      return "Đang hoàn tất";
+    case "completed":
+      return "Đã hoàn thành";
+    case "recovered":
+      return "Cần khôi phục";
+    case "error":
+      return "Lỗi phiên";
+    default:
+      return "Đang tải";
+  }
+}

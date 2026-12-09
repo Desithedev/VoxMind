@@ -9,7 +9,8 @@ pub mod events;
 pub mod session;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use audio_capture::{AudioCaptureBackend, WindowsWasapiBackend};
 use specta_typescript::Typescript;
@@ -124,30 +125,47 @@ pub fn run() -> Result<(), AppError> {
     }
 
     let invoke_handler = builder.invoke_handler();
-    let app = tauri::Builder::default()
-        .invoke_handler(invoke_handler)
-        .setup(move |app| {
-            builder.mount_events(app);
-            let sink: Arc<dyn SessionEventSink> =
-                Arc::new(TauriEventSink::new(app.handle().clone()));
-            let paths = AppPaths::default_local();
-            let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
-            let audio_backend: Arc<dyn AudioCaptureBackend> = Arc::new(WindowsWasapiBackend::new());
-            let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(LocalSttFactory);
+    let app =
+        tauri::Builder::default()
+            .invoke_handler(invoke_handler)
+            .setup(move |app| {
+                builder.mount_events(app);
+                let sink: Arc<dyn SessionEventSink> =
+                    Arc::new(TauriEventSink::new(app.handle().clone()));
+                let paths = AppPaths::default_local();
+                let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
+                let audio_backend: Arc<dyn AudioCaptureBackend> =
+                    Arc::new(WindowsWasapiBackend::new());
+                let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(LocalSttFactory);
 
-            let manager = tauri::async_runtime::block_on(SessionManager::initialize(
-                paths,
-                secrets,
-                audio_backend,
-                stt_factory,
-                sink,
-            ))?;
-            app.manage(Arc::new(manager));
-            Ok(())
-        })
-        .build(tauri::generate_context!())
-        .map_err(|err| AppError::Internal(format!("Tauri application build failed: {err}")))?;
+                let manager = Arc::new(tauri::async_runtime::block_on(
+                    SessionManager::initialize(paths, secrets, audio_backend, stt_factory, sink),
+                )?);
+                let weak_manager = Arc::downgrade(&manager);
+                tauri::async_runtime::spawn(run_webhook_outbox_loop(
+                    weak_manager,
+                    Duration::from_secs(5),
+                ));
+                app.manage(manager);
+                Ok(())
+            })
+            .build(tauri::generate_context!())
+            .map_err(|err| AppError::Internal(format!("Tauri application build failed: {err}")))?;
 
     app.run(|_, _| {});
     Ok(())
+}
+
+async fn run_webhook_outbox_loop(weak_manager: Weak<SessionManager>, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate startup tick so outbound HTTP retries do not block launch.
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let Some(manager) = weak_manager.upgrade() else {
+            break;
+        };
+        let _ = manager.dispatch_pending_webhooks().await;
+    }
 }
