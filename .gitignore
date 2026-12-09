@@ -4,3 +4,5 @@ target/
 *.wav
 .env
 node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/gen/

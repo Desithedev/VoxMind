@@ -1,0 +1,46 @@
+[package]
+name = "call-agent-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tauri v2 desktop application coordinating dual-channel audio capture, STT, SQLite/FTS5 storage, and hybrid LLM summaries"
+
+[lib]
+name = "call_agent_desktop_lib"
+
+[[bin]]
+name = "call-agent-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+async-trait = "0.1"
+audio-capture = { path = "../../../crates/audio-capture" }
+chrono = "0.4"
+core-types = { path = "../../../crates/core-types" }
+futures-util = "0.3"
+live-agent = { path = "../../../crates/live-agent" }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
+specta-typescript = "0.0.15"
+storage-export = { path = "../../../crates/storage-export" }
+stt-engine = { path = "../../../crates/stt-engine" }
+tauri = { version = "2", features = [] }
+tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+hmac = "0.12"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+
+[lints]
+workspace = true

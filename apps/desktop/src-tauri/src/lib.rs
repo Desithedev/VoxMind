@@ -1,0 +1,153 @@
+//! Tauri v2 desktop composition root wiring audio capture, STT, SQLite/FTS5 storage, and hybrid LLM.
+
+#![warn(missing_docs)]
+
+pub mod commands;
+pub mod dto;
+pub mod error;
+pub mod events;
+pub mod session;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use audio_capture::{AudioCaptureBackend, WindowsWasapiBackend};
+use specta_typescript::Typescript;
+use storage_export::{KeyringSecretStore, SecretStore};
+use tauri::Manager;
+use tauri_specta::{collect_commands, collect_events, Builder};
+
+#[doc(inline)]
+pub use dto::{
+    AppSettingsDto, AudioDevicesDto, BootstrapStateDto, ExportMarkdownResultDto, LlmProfileDto,
+    LlmProviderKindDto, MeetingDetailDto, MeetingRecordDto, MeetingSearchHitDto, ModelLicenseDto,
+    ModelStatusDto, SaveAppSettingsInput, SessionSnapshotDto, StartMeetingRequest,
+    UpsertWebhookInput, WebhookDeliveryStatusDto, WebhookEndpointDto, WebhookOutboxDto,
+};
+#[doc(inline)]
+pub use error::AppError;
+#[doc(inline)]
+pub use events::{
+    AskAiTurnStateEvent, AudioMeterEvent, CoachingCardEvent, McpProposalEvent, McpResultEvent,
+    MetricsEvent, ModelDownloadProgressEvent, SessionEventSink, SessionRuntimeEvent,
+    SessionStateEvent, TauriEventSink, TranscriptStreamEvent,
+};
+#[doc(inline)]
+pub use session::{AppPaths, LocalSttFactory, SessionManager, SttProviderFactory};
+
+/// Builds the `tauri_specta::Builder` registering all typed commands and events.
+#[must_use]
+pub fn build_specta_builder() -> Builder<tauri::Wry> {
+    Builder::<tauri::Wry>::new()
+        .commands(collect_commands![
+            commands::bootstrap_state,
+            commands::enter_pre_call,
+            commands::dismiss_recovery,
+            commands::list_audio_devices,
+            commands::start_audio_preview,
+            commands::stop_audio_preview,
+            commands::start_meeting,
+            commands::pause_meeting,
+            commands::resume_meeting,
+            commands::stop_meeting,
+            commands::switch_language,
+            commands::finalize_recovered_meeting,
+            commands::ask_ai_now,
+            commands::approve_mcp_tool,
+            commands::reject_mcp_tool,
+            commands::get_meeting_detail,
+            commands::list_meetings,
+            commands::search_meetings,
+            commands::update_meeting_summary,
+            commands::regenerate_summary,
+            commands::export_markdown,
+            commands::upsert_webhook_endpoint,
+            commands::delete_webhook_endpoint,
+            commands::retry_webhook,
+            commands::dispatch_pending_webhooks,
+            commands::get_settings,
+            commands::save_settings,
+            commands::list_models,
+            commands::download_model,
+            commands::set_compact_mode,
+        ])
+        .events(collect_events![
+            AudioMeterEvent,
+            TranscriptStreamEvent,
+            MetricsEvent,
+            CoachingCardEvent,
+            AskAiTurnStateEvent,
+            McpProposalEvent,
+            McpResultEvent,
+            SessionStateEvent,
+            ModelDownloadProgressEvent,
+        ])
+        .disable_serde_phases()
+        .dangerously_cast_bigints_to_number()
+}
+
+/// Exports generated `tauri-specta` TypeScript commands, events, and DTO types to `output_path`.
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] or [`AppError::Internal`] if creating directories or exporting TypeScript fails.
+pub fn export_typescript_bindings(output_path: impl AsRef<Path>) -> Result<(), AppError> {
+    let path = output_path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    build_specta_builder()
+        .export(Typescript::default(), path)
+        .map_err(|err| AppError::Internal(format!("specta TypeScript export failed: {err}")))?;
+    Ok(())
+}
+
+/// Starts the Tauri v2 desktop application, exporting TypeScript bindings in debug builds.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if initializing `SessionManager` or running the Tauri runtime fails.
+pub fn run() -> Result<(), AppError> {
+    let builder = build_specta_builder();
+
+    #[cfg(debug_assertions)]
+    {
+        let bindings_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("src")
+            .join("bindings.ts");
+        builder
+            .export(Typescript::default(), bindings_path)
+            .map_err(|err| AppError::Internal(format!("specta TypeScript export failed: {err}")))?;
+    }
+
+    let invoke_handler = builder.invoke_handler();
+    let app = tauri::Builder::default()
+        .invoke_handler(invoke_handler)
+        .setup(move |app| {
+            builder.mount_events(app);
+            let sink: Arc<dyn SessionEventSink> =
+                Arc::new(TauriEventSink::new(app.handle().clone()));
+            let paths = AppPaths::default_local();
+            let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
+            let audio_backend: Arc<dyn AudioCaptureBackend> = Arc::new(WindowsWasapiBackend::new());
+            let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(LocalSttFactory);
+
+            let manager = tauri::async_runtime::block_on(SessionManager::initialize(
+                paths,
+                secrets,
+                audio_backend,
+                stt_factory,
+                sink,
+            ))?;
+            app.manage(Arc::new(manager));
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .map_err(|err| AppError::Internal(format!("Tauri application build failed: {err}")))?;
+
+    app.run(|_, _| {});
+    Ok(())
+}
