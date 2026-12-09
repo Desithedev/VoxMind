@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/core-types"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+await_holding_lock = "deny"

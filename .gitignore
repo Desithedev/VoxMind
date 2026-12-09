@@ -1,0 +1,6 @@
+target/
+*.onnx
+*.ort
+*.wav
+.env
+node_modules/
