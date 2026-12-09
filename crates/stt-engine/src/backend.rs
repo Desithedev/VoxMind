@@ -1,0 +1,367 @@
+//! Local ASR backend abstraction and `sherpa-onnx` engine wrappers.
+
+use std::fmt;
+use std::path::Path;
+
+use sherpa_onnx::{
+    OfflineMoonshineModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
+    OfflineWhisperModelConfig, OnlineRecognizer, OnlineRecognizerConfig,
+    OnlineTransducerModelConfig,
+};
+
+use crate::error::SttError;
+
+/// Shared, thread-safe local ASR inference backend.
+///
+/// One backend instance is wrapped in `Arc` and shared across both `You` and `Them`
+/// speaker channels to halve model RAM footprint.
+pub trait LocalAsrBackend: Send + Sync {
+    /// Returns the short engine identifier stamped on emitted [`core_types::TranscriptEvent`]s.
+    fn engine_name(&self) -> &'static str;
+
+    /// Runs local ASR inference on 16 kHz mono `f32` audio samples.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SttError::DecodeFailed`] if the underlying recognizer fails to produce a result.
+    fn transcribe(
+        &self,
+        samples_16khz: &[f32],
+        language_hint: Option<&str>,
+    ) -> Result<String, SttError>;
+}
+
+/// Moonshine v2 offline/windowed ASR backend powered by `sherpa-onnx`.
+pub struct SherpaMoonshineV2Backend {
+    recognizer: OfflineRecognizer,
+    engine_name: &'static str,
+}
+
+impl fmt::Debug for SherpaMoonshineV2Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SherpaMoonshineV2Backend")
+            .field("engine_name", &self.engine_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SherpaMoonshineV2Backend {
+    /// Creates a Moonshine v2 recognizer from explicit ONNX and token artifact paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`SttError::ModelFileMissing`] if any artifact path is missing
+    /// - [`SttError::EngineInitFailed`] if `sherpa-onnx` fails to initialize the recognizer
+    pub fn new(
+        encoder_path: &Path,
+        merged_decoder_path: &Path,
+        tokens_path: &Path,
+        engine_name: &'static str,
+        num_threads: i32,
+    ) -> Result<Self, SttError> {
+        let encoder = require_file_string(encoder_path)?;
+        let merged_decoder = require_file_string(merged_decoder_path)?;
+        let tokens = require_file_string(tokens_path)?;
+
+        let mut config = OfflineRecognizerConfig::default();
+        config.model_config.moonshine = OfflineMoonshineModelConfig {
+            encoder: Some(encoder),
+            merged_decoder: Some(merged_decoder),
+            ..Default::default()
+        };
+        config.model_config.tokens = Some(tokens);
+        config.model_config.num_threads = num_threads.max(1);
+        config.model_config.provider = Some("cpu".to_string());
+        config.decoding_method = Some("greedy_search".to_string());
+
+        let recognizer = OfflineRecognizer::create(&config).ok_or_else(|| {
+            SttError::EngineInitFailed(format!(
+                "failed to create Moonshine v2 recognizer ({engine_name}) from {}",
+                encoder_path.display()
+            ))
+        })?;
+
+        Ok(Self {
+            recognizer,
+            engine_name,
+        })
+    }
+
+    /// Creates a Moonshine v2 recognizer from a directory containing
+    /// `encoder_model.onnx`, `decoder_model_merged.onnx`, and `tokens.txt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SttError::ModelFileMissing`] or [`SttError::EngineInitFailed`] on failure.
+    pub fn from_model_dir(
+        model_dir: &Path,
+        engine_name: &'static str,
+        num_threads: i32,
+    ) -> Result<Self, SttError> {
+        Self::new(
+            &model_dir.join("encoder_model.onnx"),
+            &model_dir.join("decoder_model_merged.onnx"),
+            &model_dir.join("tokens.txt"),
+            engine_name,
+            num_threads,
+        )
+    }
+}
+
+impl LocalAsrBackend for SherpaMoonshineV2Backend {
+    fn engine_name(&self) -> &'static str {
+        self.engine_name
+    }
+
+    fn transcribe(
+        &self,
+        samples_16khz: &[f32],
+        _language_hint: Option<&str>,
+    ) -> Result<String, SttError> {
+        decode_offline_recognizer(&self.recognizer, samples_16khz)
+    }
+}
+
+/// Whisper ONNX offline ASR backend powered by `sherpa-onnx`.
+pub struct SherpaWhisperBackend {
+    recognizer: OfflineRecognizer,
+    engine_name: &'static str,
+}
+
+impl fmt::Debug for SherpaWhisperBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SherpaWhisperBackend")
+            .field("engine_name", &self.engine_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SherpaWhisperBackend {
+    /// Creates a Whisper recognizer from explicit encoder, decoder, and tokens paths.
+    ///
+    /// Pass `""` as `language` to trigger Whisper automatic language detection in bilingual mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`SttError::ModelFileMissing`] if any artifact path is missing
+    /// - [`SttError::EngineInitFailed`] if `sherpa-onnx` fails to initialize the recognizer
+    pub fn new(
+        encoder_path: &Path,
+        decoder_path: &Path,
+        tokens_path: &Path,
+        language: &str,
+        engine_name: &'static str,
+        num_threads: i32,
+    ) -> Result<Self, SttError> {
+        let encoder = require_file_string(encoder_path)?;
+        let decoder = require_file_string(decoder_path)?;
+        let tokens = require_file_string(tokens_path)?;
+
+        let mut config = OfflineRecognizerConfig::default();
+        config.model_config.whisper = OfflineWhisperModelConfig {
+            encoder: Some(encoder),
+            decoder: Some(decoder),
+            language: Some(language.to_string()),
+            task: Some("transcribe".to_string()),
+            ..Default::default()
+        };
+        config.model_config.tokens = Some(tokens);
+        config.model_config.num_threads = num_threads.max(1);
+        config.model_config.provider = Some("cpu".to_string());
+        config.decoding_method = Some("greedy_search".to_string());
+
+        let recognizer = OfflineRecognizer::create(&config).ok_or_else(|| {
+            SttError::EngineInitFailed(format!(
+                "failed to create Whisper recognizer ({engine_name}) from {}",
+                encoder_path.display()
+            ))
+        })?;
+
+        Ok(Self {
+            recognizer,
+            engine_name,
+        })
+    }
+
+    /// Creates a Whisper recognizer from a directory containing
+    /// `encoder.int8.onnx`, `decoder.int8.onnx`, and `tokens.txt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SttError::ModelFileMissing`] or [`SttError::EngineInitFailed`] on failure.
+    pub fn from_model_dir(
+        model_dir: &Path,
+        language: &str,
+        engine_name: &'static str,
+        num_threads: i32,
+    ) -> Result<Self, SttError> {
+        Self::new(
+            &model_dir.join("encoder.int8.onnx"),
+            &model_dir.join("decoder.int8.onnx"),
+            &model_dir.join("tokens.txt"),
+            language,
+            engine_name,
+            num_threads,
+        )
+    }
+}
+
+impl LocalAsrBackend for SherpaWhisperBackend {
+    fn engine_name(&self) -> &'static str {
+        self.engine_name
+    }
+
+    fn transcribe(
+        &self,
+        samples_16khz: &[f32],
+        _language_hint: Option<&str>,
+    ) -> Result<String, SttError> {
+        decode_offline_recognizer(&self.recognizer, samples_16khz)
+    }
+}
+
+/// Opt-in non-commercial Zipformer RNNT streaming transducer backend powered by `sherpa-onnx`.
+pub struct SherpaZipformerStreamingBackend {
+    recognizer: OnlineRecognizer,
+    engine_name: &'static str,
+}
+
+impl fmt::Debug for SherpaZipformerStreamingBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SherpaZipformerStreamingBackend")
+            .field("engine_name", &self.engine_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SherpaZipformerStreamingBackend {
+    /// Creates an online Zipformer RNNT recognizer from explicit transducer paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`SttError::ModelFileMissing`] if any artifact path is missing
+    /// - [`SttError::EngineInitFailed`] if `sherpa-onnx` fails to initialize the recognizer
+    pub fn new(
+        encoder_path: &Path,
+        decoder_path: &Path,
+        joiner_path: &Path,
+        tokens_path: &Path,
+        engine_name: &'static str,
+        num_threads: i32,
+    ) -> Result<Self, SttError> {
+        let encoder = require_file_string(encoder_path)?;
+        let decoder = require_file_string(decoder_path)?;
+        let joiner = require_file_string(joiner_path)?;
+        let tokens = require_file_string(tokens_path)?;
+
+        let mut config = OnlineRecognizerConfig::default();
+        config.model_config.transducer = OnlineTransducerModelConfig {
+            encoder: Some(encoder),
+            decoder: Some(decoder),
+            joiner: Some(joiner),
+        };
+        config.model_config.tokens = Some(tokens);
+        config.model_config.num_threads = num_threads.max(1);
+        config.model_config.provider = Some("cpu".to_string());
+        config.decoding_method = Some("greedy_search".to_string());
+        config.enable_endpoint = true;
+
+        let recognizer = OnlineRecognizer::create(&config).ok_or_else(|| {
+            SttError::EngineInitFailed(format!(
+                "failed to create Zipformer streaming recognizer ({engine_name}) from {}",
+                encoder_path.display()
+            ))
+        })?;
+
+        Ok(Self {
+            recognizer,
+            engine_name,
+        })
+    }
+
+    /// Creates an online Zipformer RNNT recognizer from a directory containing
+    /// `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, and `tokens.txt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SttError::ModelFileMissing`] or [`SttError::EngineInitFailed`] on failure.
+    pub fn from_model_dir(
+        model_dir: &Path,
+        engine_name: &'static str,
+        num_threads: i32,
+    ) -> Result<Self, SttError> {
+        Self::new(
+            &model_dir.join("encoder.onnx"),
+            &model_dir.join("decoder.onnx"),
+            &model_dir.join("joiner.onnx"),
+            &model_dir.join("tokens.txt"),
+            engine_name,
+            num_threads,
+        )
+    }
+}
+
+impl LocalAsrBackend for SherpaZipformerStreamingBackend {
+    fn engine_name(&self) -> &'static str {
+        self.engine_name
+    }
+
+    fn transcribe(
+        &self,
+        samples_16khz: &[f32],
+        _language_hint: Option<&str>,
+    ) -> Result<String, SttError> {
+        if samples_16khz.is_empty() {
+            return Ok(String::new());
+        }
+        let stream = self.recognizer.create_stream();
+        stream.accept_waveform(16_000, samples_16khz);
+        stream.input_finished();
+        while self.recognizer.is_ready(&stream) {
+            self.recognizer.decode(&stream);
+        }
+        let result = self.recognizer.get_result(&stream).ok_or_else(|| {
+            SttError::DecodeFailed("online recognizer returned no result".to_string())
+        })?;
+        Ok(result.text.trim().to_string())
+    }
+}
+
+fn decode_offline_recognizer(
+    recognizer: &OfflineRecognizer,
+    samples_16khz: &[f32],
+) -> Result<String, SttError> {
+    if samples_16khz.is_empty() {
+        return Ok(String::new());
+    }
+    let stream = recognizer.create_stream();
+    stream.accept_waveform(16_000, samples_16khz);
+    recognizer.decode(&stream);
+    let result = stream.get_result().ok_or_else(|| {
+        SttError::DecodeFailed("offline recognizer returned no result".to_string())
+    })?;
+    Ok(result.text.trim().to_string())
+}
+
+fn require_file_string(path: &Path) -> Result<String, SttError> {
+    if !path.is_file() {
+        return Err(SttError::ModelFileMissing {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_sherpa_onnx_dll_loads_and_reports_version() {
+        let ver = sherpa_onnx::version();
+        let ort_ver = sherpa_onnx::onnxruntime_version();
+        assert!(!ver.is_empty());
+        assert!(!ort_ver.is_empty());
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core-types", "crates/audio-capture"]
+members = ["crates/core-types", "crates/audio-capture", "crates/stt-engine"]
 
 [workspace.package]
 version = "0.1.0"

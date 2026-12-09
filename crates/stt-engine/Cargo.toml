@@ -1,0 +1,21 @@
+[package]
+name = "stt-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified speech-to-text provider, model manifest and license guard, Silero VAD, and local sherpa-onnx ASR"
+
+[dependencies]
+async-trait = "0.1"
+core-types = { path = "../core-types" }
+sha2 = "0.10"
+sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
