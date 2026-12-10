@@ -50,7 +50,7 @@ pub struct SttFallbackNotice {
 }
 
 struct ActiveRuntime {
-    cfg: SttSessionConfig,
+    cfg: Arc<Mutex<SttSessionConfig>>,
     route: Arc<AsyncRwLock<RouteTarget>>,
     local_active_flag: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
@@ -146,9 +146,10 @@ impl TranscriptionProvider for AutoFallbackSttProvider {
                     switched_rx,
                 ));
 
+                let shared_cfg = Arc::new(Mutex::new(cfg));
                 let watcher_task = tokio::spawn(run_health_failover_watcher(WatcherParams {
                     session_id: session_id.to_owned(),
-                    cfg: cfg.clone(),
+                    cfg: Arc::clone(&shared_cfg),
                     health_rx: health_rx.clone(),
                     stop_rx,
                     route: Arc::clone(&route),
@@ -164,7 +165,7 @@ impl TranscriptionProvider for AutoFallbackSttProvider {
                 }));
 
                 self.runtime = Some(ActiveRuntime {
-                    cfg,
+                    cfg: shared_cfg,
                     route,
                     local_active_flag,
                     stop_tx,
@@ -240,7 +241,7 @@ impl TranscriptionProvider for AutoFallbackSttProvider {
                 self.initial_cloud = Some(cloud);
 
                 self.runtime = Some(ActiveRuntime {
-                    cfg,
+                    cfg: Arc::new(Mutex::new(cfg)),
                     route: Arc::new(AsyncRwLock::new(RouteTarget::Local(local))),
                     local_active_flag,
                     stop_tx,
@@ -297,7 +298,9 @@ impl TranscriptionProvider for AutoFallbackSttProvider {
 
     async fn switch_language(&mut self, language: LanguageMode) -> Result<(), SttError> {
         let rt = self.runtime.as_mut().ok_or(SttError::SessionNotStarted)?;
-        rt.cfg.language = language;
+        if let Ok(mut guard) = rt.cfg.lock() {
+            guard.language = language;
+        }
 
         let mut route_guard = rt.route.write().await;
         match &mut *route_guard {

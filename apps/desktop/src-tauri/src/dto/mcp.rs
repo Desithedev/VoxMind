@@ -221,7 +221,7 @@ impl McpServerDto {
 }
 
 /// Write-only payload for creating or updating an MCP server configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct UpsertMcpServerInput {
     /// Stable unique server identifier.
     pub id: String,
@@ -237,6 +237,23 @@ pub struct UpsertMcpServerInput {
     pub transport: McpTransportInput,
     /// Write-only Bearer token (`None` keeps existing token, `""` clears it).
     pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for UpsertMcpServerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpsertMcpServerInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("default_tool_policy", &self.default_tool_policy)
+            .field("tool_policies", &self.tool_policies)
+            .field("transport", &self.transport)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// Result returned by `test_mcp_server` after attempting handshake and tool discovery.

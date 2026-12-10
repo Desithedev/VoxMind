@@ -119,7 +119,7 @@ pub struct AppSettingsDto {
 }
 
 /// Write-only settings payload carrying optional secret updates into OS credential storage.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct SaveAppSettingsInput {
     /// Updated configuration fields.
     pub settings: AppSettingsDto,
@@ -129,4 +129,24 @@ pub struct SaveAppSettingsInput {
     pub strong_llm_api_key: Option<String>,
     /// Optional updated cloud STT API key (`None` leaves existing key untouched, `""` clears it).
     pub cloud_stt_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for SaveAppSettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveAppSettingsInput")
+            .field("settings", &self.settings)
+            .field(
+                "fast_llm_api_key",
+                &self.fast_llm_api_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "strong_llm_api_key",
+                &self.strong_llm_api_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "cloud_stt_api_key",
+                &self.cloud_stt_api_key.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }

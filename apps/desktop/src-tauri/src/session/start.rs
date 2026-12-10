@@ -63,6 +63,13 @@ impl SessionManager {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
 
+        // Resolve LLM credentials before opening OS audio handles, STT streams, or DB rows.
+        let fast_profile = settings_snapshot.fast_llm.to_live_profile();
+        let fast_api_key = self
+            .secrets
+            .get_secret(&fast_profile.secret_ref)?
+            .unwrap_or_default();
+
         let requested_stt = req.stt_mode.unwrap_or(settings_snapshot.stt_mode);
         let language = req.language_mode.unwrap_or(settings_snapshot.language_mode);
         let vi_pipeline = req.vi_pipeline.unwrap_or(settings_snapshot.vi_pipeline);
@@ -261,11 +268,15 @@ impl SessionManager {
         }
 
         let Some(audio_rx) = take_audio_rx(&mut capture) else {
+            let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
+            let _ = stt_provider.stop().await;
             return Err(AppError::Internal(
                 "audio pipeline receiver unavailable".to_owned(),
             ));
         };
         let Some(meter_rx) = take_meter_rx(&mut capture) else {
+            let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
+            let _ = stt_provider.stop().await;
             return Err(AppError::Internal(
                 "meter pipeline receiver unavailable".to_owned(),
             ));
@@ -284,11 +295,6 @@ impl SessionManager {
             }
         }
 
-        let fast_profile = settings_snapshot.fast_llm.to_live_profile();
-        let fast_api_key = self
-            .secrets
-            .get_secret(&fast_profile.secret_ref)?
-            .unwrap_or_default();
         let mut orch_cfg = LiveOrchestratorConfig::new(fast_profile);
         orch_cfg.pre_call_brief = req.pre_call_brief.clone();
         let (orchestrator_raw, live_event_rx) = LiveOrchestrator::with_channel(

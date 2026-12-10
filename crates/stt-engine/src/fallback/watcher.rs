@@ -15,7 +15,7 @@ use super::{FallbackNoticeCallback, LocalSttBuilder, SttFallbackNotice};
 
 pub(super) struct WatcherParams {
     pub(super) session_id: String,
-    pub(super) cfg: SttSessionConfig,
+    pub(super) cfg: Arc<Mutex<SttSessionConfig>>,
     pub(super) health_rx: watch::Receiver<CloudConnectionHealth>,
     pub(super) stop_rx: watch::Receiver<bool>,
     pub(super) route: Arc<AsyncRwLock<RouteTarget>>,
@@ -50,13 +50,19 @@ pub(super) async fn run_health_failover_watcher(mut params: WatcherParams) {
                 if !missing_local_notice_sent {
                     let reason =
                         format!("Cloud STT disconnected for {elapsed_ms}ms ({last_error})");
-                    let cfg_clone = params.cfg.clone();
+                    let cfg_snapshot = params
+                        .cfg
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let cfg_for_build = cfg_snapshot.clone();
                     let builder = Arc::clone(&params.local_builder);
-                    let build_res = tokio::task::spawn_blocking(move || builder(&cfg_clone)).await;
+                    let build_res =
+                        tokio::task::spawn_blocking(move || builder(&cfg_for_build)).await;
 
                     match build_res {
                         Ok(Ok(mut local)) => {
-                            match local.start(&params.session_id, params.cfg.clone()).await {
+                            match local.start(&params.session_id, cfg_snapshot).await {
                                 Ok(local_rx) => {
                                     let replayed_ok =
                                         perform_atomic_switchover(&params, local, local_rx, reason)

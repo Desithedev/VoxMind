@@ -64,3 +64,27 @@ fn sse_decoder_preserves_split_utf8_across_chunks() {
         StreamAction::Done => panic!("expected delta"),
     }
 }
+
+#[test]
+fn openai_adapter_ignores_null_error_field_in_envelope_and_sse() {
+    let openai = adapter_for_provider(LlmProviderKind::OpenAiCompatible);
+    let envelope = serde_json::json!({
+        "error": null,
+        "choices": [{
+            "message": { "content": "hello" }
+        }]
+    });
+    let text = openai
+        .extract_completion_text(&envelope, "")
+        .expect("null error must not fail");
+    assert_eq!(text, "hello");
+
+    let sse = openai
+        .parse_sse_event(
+            None,
+            r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#,
+            "",
+        )
+        .expect("null error in sse must not fail");
+    assert_eq!(sse, Some(StreamAction::Delta("hi".to_owned())));
+}

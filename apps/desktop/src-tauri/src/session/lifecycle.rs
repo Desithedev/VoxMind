@@ -89,7 +89,6 @@ impl SessionManager {
                 });
             }
             let active = guard.active.as_ref().ok_or(AppError::NoActiveSession)?;
-            active.paused.store(true, Ordering::Release);
             active.meeting_id.clone()
         };
 
@@ -99,6 +98,9 @@ impl SessionManager {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(active) = &guard.active {
+                active.paused.store(true, Ordering::Release);
+            }
             guard.state = SessionState::Paused;
         }
         let snap = self.session_snapshot();
@@ -122,7 +124,6 @@ impl SessionManager {
                 });
             }
             let active = guard.active.as_ref().ok_or(AppError::NoActiveSession)?;
-            active.paused.store(false, Ordering::Release);
             active.meeting_id.clone()
         };
 
@@ -132,6 +133,9 @@ impl SessionManager {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(active) = &guard.active {
+                active.paused.store(false, Ordering::Release);
+            }
             guard.state = SessionState::Recording;
         }
         let snap = self.session_snapshot();
@@ -201,11 +205,16 @@ impl SessionManager {
             guard.active.take().ok_or(AppError::NoActiveSession)?
         };
 
-        self.repo
+        let mut first_err: Option<AppError> = self
+            .repo
             .update_meeting_status(&active.meeting_id, SessionState::Finalizing)
-            .await?;
+            .await
+            .err()
+            .map(AppError::from);
         self.emit_session_state(&self.session_snapshot(), None);
 
+        // Always tear down hardware capture, STT, and all 6 worker tasks unconditionally so
+        // no handle or task can leak even when DB or STT returns an error.
         let _ = active.stop_tx.send(true);
         if let Some(capture) = active.capture.take() {
             let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
@@ -220,9 +229,12 @@ impl SessionManager {
             let _ = task.await;
         }
 
-        {
+        let stt_stop_res = {
             let mut stt = active.stt_provider.lock().await;
-            stt.stop().await?;
+            stt.stop().await
+        };
+        if let Err(err) = stt_stop_res {
+            first_err.get_or_insert_with(|| AppError::from(err));
         }
         if let Some(task) = active.transcript_task.take() {
             let _ = task.await;
@@ -243,32 +255,63 @@ impl SessionManager {
             let _ = task.await;
         }
 
+        if let Some(err) = first_err {
+            return Err(self.transition_to_error_state(metrics, err));
+        }
+
+        match self
+            .finalize_stopped_meeting_db(&meeting_id, started_at_ms, &metrics)
+            .await
+        {
+            Ok(summary_notice) => {
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.state = SessionState::Completed;
+                    guard.metrics = metrics;
+                    guard.last_completed_meeting_id = Some(meeting_id.clone());
+                    if summary_notice.is_some() {
+                        guard.fallback_notice = summary_notice;
+                    }
+                }
+                self.emit_session_state(&self.session_snapshot(), None);
+                self.get_meeting_detail(&meeting_id).await
+            }
+            Err(err) => Err(self.transition_to_error_state(metrics, err)),
+        }
+    }
+
+    async fn finalize_stopped_meeting_db(
+        &self,
+        meeting_id: &str,
+        started_at_ms: i64,
+        metrics: &core_types::MeetingMetrics,
+    ) -> Result<Option<String>, AppError> {
         let ended_at = Utc::now().timestamp_millis();
         let duration_ms = u64::try_from(ended_at.saturating_sub(started_at_ms).max(0)).unwrap_or(0);
 
         self.repo
             .finalize_meeting(
-                &meeting_id,
+                meeting_id,
                 SessionState::Finalizing,
                 ended_at,
                 duration_ms,
-                Some(&metrics),
+                Some(metrics),
             )
             .await?;
 
-        let summary_notice = self.try_summarize_and_save(&meeting_id).await;
+        let summary_notice = self.try_summarize_and_save(meeting_id).await;
 
         self.repo
             .finalize_meeting(
-                &meeting_id,
+                meeting_id,
                 SessionState::Completed,
                 ended_at,
                 duration_ms,
-                Some(&metrics),
+                Some(metrics),
             )
             .await?;
 
-        let detail_for_hooks = self.repo.get_meeting_detail(&meeting_id).await?;
+        let detail_for_hooks = self.repo.get_meeting_detail(meeting_id).await?;
         let now_ms = Utc::now().timestamp_millis();
         let queued = self
             .repo
@@ -277,19 +320,22 @@ impl SessionManager {
         if !queued.is_empty() {
             let _ = self.webhook_dispatcher.dispatch_due_once(now_ms).await;
         }
+        Ok(summary_notice)
+    }
 
+    fn transition_to_error_state(
+        &self,
+        metrics: core_types::MeetingMetrics,
+        err: AppError,
+    ) -> AppError {
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.state = SessionState::Completed;
+            guard.state = SessionState::Error;
             guard.metrics = metrics;
-            guard.last_completed_meeting_id = Some(meeting_id.clone());
-            if summary_notice.is_some() {
-                guard.fallback_notice = summary_notice;
-            }
         }
-        self.emit_session_state(&self.session_snapshot(), None);
-
-        self.get_meeting_detail(&meeting_id).await
+        let snap = self.session_snapshot();
+        self.emit_session_state(&snap, Some(err.to_string()));
+        err
     }
 
     /// Summarizes and completes a meeting that was recovered after an unexpected crash.

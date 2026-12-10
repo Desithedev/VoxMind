@@ -267,7 +267,7 @@ impl LlmProtocolAdapter for OpenAiCompatibleAdapter {
             ))
         })?;
 
-        if let Some(err_obj) = payload.get("error") {
+        if let Some(err_obj) = payload.get("error").filter(|v| !v.is_null()) {
             let msg = err_obj
                 .get("message")
                 .and_then(|v| v.as_str())

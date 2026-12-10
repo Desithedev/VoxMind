@@ -34,11 +34,11 @@
 ## 3. Tiến Độ Nhánh `refactor/be-modular-oop`
 
 - [x] Tạo nhánh cô lập `refactor/be-modular-oop` từ `aad8ce6`
-- [x] Lập Sổ 1 (`docs/DECISIONS.md`), Sổ 2 (`docs/WORKLOG.md`), file ranh giới `CLAUDE.md` + `AGENTS.md`, và `scripts/quality-gates.ps1`
-- [ ] Tách `crates/audio-capture` & `crates/mcp-host` xuống `<= 500` dòng/file
-- [ ] Tách `crates/stt-engine` (`cloud/`, `local/`, `model_manager/`, `manifest/`, `fallback/`) xuống `<= 500` dòng/file
-- [ ] Tách `crates/live-agent` (`llm/`, `orchestrator/`, `summarizer/`, `context/`) xuống `<= 500` dòng/file
-- [ ] Tách `crates/storage-export` (`db/`) xuống `<= 500` dòng/file
-- [ ] Tách `apps/desktop/src-tauri` (`dto/`, `commands/`, `session/`) xuống `<= 500` dòng/file
-- [ ] Chạy toàn bộ `scripts/quality-gates.ps1` (debug + `--release` + FE + `bindings.ts` drift)
-- [ ] Chạy Adversarial Review Agent độc lập trên diff `master..HEAD`
+- [x] Lập Sổ 1 (`docs/DECISIONS.md`), Sổ 2 (`docs/WORKLOG.md`), file ranh giới `CLAUDE.md` + `AGENTS.md`, và `scripts/quality-gates.ps1` (`2b2cc66`)
+- [x] Tách `crates/audio-capture` (`platform/windows/{mod,capture,pcm,tests}`) & `crates/mcp-host` (`pool/{mod,types,lifecycle}`) xuống `<= 500` dòng/file (`b01427f`)
+- [x] Tách `crates/stt-engine` (`cloud/{mod,config,dialect,deepgram,speechmatics,openai_realtime,health,worker,provider}`, `local/{mod,loader,pipeline,tests}`, `model_manager/{mod,types,download}`, `manifest/{mod,validation,tests}`, `fallback/{mod,buffer,watcher}`) xuống `<= 500` dòng/file (`b01427f`)
+- [x] Tách `crates/live-agent` (`llm/{mod,types,json_utils,adapter,openai,anthropic,sse,client,tests}`, `orchestrator/{mod,types,mcp_router,coaching,proposals,ask_ai,catalog}`, `summarizer/{mod,prompts,parser}`, `context/{mod,mcp_store,window}`) xuống `<= 500` dòng/file (`0164b20`)
+- [x] Tách `crates/storage-export` (`db/{mod,models,codec,rows,meetings,artifacts,search,webhooks}`) xuống `<= 500` dòng/file (`2bb16ef`)
+- [x] Tách `apps/desktop/src-tauri` (`dto/{mod,settings,webhook,meeting,session,model,mcp}`, `commands/{mod,session,intelligence,mcp,meetings,webhooks,settings,models}`, `session/{mod,audio_preview,start,lifecycle,pipeline,scoping,intelligence,mcp,mcp_runtime,meetings,webhooks,settings,models}`) xuống `<= 500` dòng/file (`c28e2ec`)
+- [x] Chạy toàn bộ `scripts/quality-gates.ps1` (10/10 gates xanh: `127/127` file BE `<= 500` dòng, `0` ký tự `U+00B7`, `0` panic/unsafe/unwrap/expect trong `122` file non-test, `fmt`, `clippy -D warnings`, `rustdoc -D warnings`, 113 Rust tests debug & `--release` + 1 pre-existing ignored WASAPI hardware smoke, 0 copyleft runtime deps, FE `tsc` + 9/9 Vitest + `vite build`, 0 drift `bindings.ts`)
+- [x] Chạy Adversarial Review Agent độc lập trên diff `master..HEAD` và vá dứt điểm 3 High + 2 Medium + 2 Low findings (`Debug` redaction trên 3 write-only DTO, teardown chống kẹt `Finalizing` ở `stop_meeting`/`start_meeting`, thứ tự DB-before-state ở `pause`/`resume`, đồng bộ `switch_language` sang failover watcher, guard `"error": null` ở OpenAI adapter, emit `AskAiTurnState::Failed` khi `list_enabled_tools` lỗi) + kiểm định lại 10/10 quality gates

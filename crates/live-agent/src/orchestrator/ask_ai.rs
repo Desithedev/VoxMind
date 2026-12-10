@@ -86,7 +86,14 @@ impl LiveOrchestrator {
         now_ms: u64,
     ) -> Result<AskAiTurnOutcome, AgentError> {
         let max_steps = self.config.effective_ask_ai_max_tool_steps();
-        let enabled_tools = self.list_enabled_tools().await?;
+        let enabled_tools = match self.list_enabled_tools().await {
+            Ok(tools) => tools,
+            Err(err) => {
+                self.emit_event(LiveAgentEvent::AskAiState(AskAiTurnState::Failed))
+                    .await;
+                return Err(err);
+            }
+        };
         let (tool_defs, tool_lookup) = build_llm_tool_catalog(&enabled_tools);
         let mut records_in_slice = Vec::new();
 

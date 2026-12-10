@@ -43,7 +43,7 @@ impl WebhookEndpointDto {
 }
 
 /// Write-only payload for creating or updating a webhook endpoint and optional HMAC secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct UpsertWebhookInput {
     /// Endpoint identifier.
     pub id: String,
@@ -61,6 +61,21 @@ pub struct UpsertWebhookInput {
     pub auto_send_on_complete: bool,
     /// Optional HMAC secret (`None` preserves existing secret, `""` clears it).
     pub secret: Option<String>,
+}
+
+impl std::fmt::Debug for UpsertWebhookInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpsertWebhookInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("platform", &self.platform)
+            .field("url", &self.url)
+            .field("secret_ref", &self.secret_ref)
+            .field("enabled", &self.enabled)
+            .field("auto_send_on_complete", &self.auto_send_on_complete)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// Delivery status of a queued webhook outbox job.

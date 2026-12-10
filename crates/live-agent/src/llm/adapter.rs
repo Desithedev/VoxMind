@@ -108,7 +108,7 @@ pub(super) fn check_error_envelope(
     envelope: &serde_json::Value,
     api_key: &str,
 ) -> Result<(), AgentError> {
-    if let Some(err_obj) = envelope.get("error") {
+    if let Some(err_obj) = envelope.get("error").filter(|v| !v.is_null()) {
         let msg = err_obj
             .get("message")
             .and_then(|v| v.as_str())
