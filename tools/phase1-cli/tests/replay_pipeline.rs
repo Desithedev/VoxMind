@@ -233,3 +233,23 @@ async fn test_phase1_benchmark_runner_produces_real_metrics_without_middle_dot()
     assert!(formatted.contains("sherpa-onnx"));
     assert!(!formatted.contains('\u{00B7}'));
 }
+
+#[tokio::test]
+async fn test_full_app_benchmark_runner_measures_all_four_subsystems_without_middle_dot() {
+    let report = phase1_cli::run_full_app_benchmark(1, 1, None, 1_000, 5)
+        .await
+        .expect("run short full-app benchmark");
+    assert_eq!(report.phase1.dsp.audio_duration_ms, 1_000);
+    assert_eq!(report.live_metrics.vad_frames, 1_000);
+    assert!(report.live_metrics.overlaps_detected >= 1);
+    assert_eq!(report.cloud_stt.ws_events_received, 100);
+    assert!(report.cloud_stt.fallback_replay_monotonic);
+    assert_eq!(report.storage_fts.corpus_meetings, 5);
+    assert_eq!(report.storage_fts.queries_executed, 100);
+
+    let formatted = phase1_cli::format_full_benchmark_report(&report);
+    assert!(formatted.contains("live-agent MetricsEngine"));
+    assert!(formatted.contains("stt-engine Cloud WS Streaming"));
+    assert!(formatted.contains("storage-export SQLite WAL + FTS5"));
+    assert!(!formatted.contains('\u{00B7}'));
+}

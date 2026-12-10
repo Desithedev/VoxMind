@@ -2483,3 +2483,56 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
 
     http_handle.abort();
 }
+
+#[tokio::test]
+async fn test_upsert_webhook_rejects_userinfo_url_without_mutating_secret_store() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let audio_backend = Arc::new(MockAudioBackend::new(
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        48_000,
+    ));
+    let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(FakeSttFactory {
+        saw_audio: Arc::new(AtomicBool::new(false)),
+    });
+    let sink = Arc::new(RecordingEventSink::default());
+
+    let manager = SessionManager::initialize(
+        paths,
+        Arc::clone(&secrets),
+        audio_backend,
+        stt_factory,
+        sink,
+    )
+    .await
+    .expect("init manager");
+
+    let err = manager
+        .upsert_webhook_endpoint(UpsertWebhookInput {
+            id: "wh-bad".to_owned(),
+            name: "Bad URL".to_owned(),
+            platform: "custom".to_owned(),
+            url: "https://embedded_token@hooks.example.com/meeting".to_owned(),
+            secret_ref: "webhook-wh-bad".to_owned(),
+            enabled: true,
+            auto_send_on_complete: true,
+            secret: Some("should-never-be-stored".to_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Storage(_)));
+    assert!(
+        !secrets
+            .has_secret("webhook-wh-bad")
+            .expect("check secret store"),
+        "invalid webhook URL must not mutate SecretStore"
+    );
+}

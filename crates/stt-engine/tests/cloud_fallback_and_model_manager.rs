@@ -1283,3 +1283,151 @@ async fn test_model_manager_download_progress_sha256_verify_cancel_and_delete() 
     stall_release.notify_waiters();
     http_task.abort();
 }
+
+#[tokio::test]
+async fn test_auto_fallback_switchover_does_not_stall_when_transcript_channel_full() {
+    // Regression test for Finding (b): when outer_rx (capacity 256) is completely full and
+    // forward_cloud_events is blocked trying to deliver another Cloud event, Cloud failover
+    // must NOT stall perform_atomic_switchover / push_audio / stop, and Local segment_ids
+    // must still remain strictly above all delivered Cloud segment_ids.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let burst_done = Arc::new(Notify::new());
+    let burst_done_srv = Arc::clone(&burst_done);
+    let drop_notify = Arc::new(Notify::new());
+    let drop_notify_srv = Arc::clone(&drop_notify);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn_handles = Vec::new();
+        for conn_idx in 0..2usize {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let bd = Arc::clone(&burst_done_srv);
+            let dn = Arc::clone(&drop_notify_srv);
+            conn_handles.push(tokio::spawn(async move {
+                let ws = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("accept ws");
+                let (mut sink, _read) = ws.split();
+                if conn_idx == 0 {
+                    // Flood >256 events on one stream to saturate outer_tx (256) plus park
+                    // forward_cloud_events awaiting channel capacity.
+                    for seq in 0..320usize {
+                        let res = json!({
+                            "type": "Results",
+                            "start": seq as f64 * 0.1,
+                            "duration": 0.1,
+                            "is_final": true,
+                            "channel": {
+                                "alternatives": [{ "transcript": format!("flood-{seq}") }]
+                            }
+                        });
+                        if sink.send(Message::text(res.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                    bd.notify_one();
+                }
+                dn.notified().await;
+                let _ = sink.send(Message::Close(None)).await;
+            }));
+        }
+
+        drop_notify_srv.notified().await;
+        for h in conn_handles {
+            let _ = h.await;
+        }
+        drop(listener);
+    });
+
+    let cloud_cfg = CloudSttConfig {
+        provider: CloudSttProviderKind::DeepgramNova,
+        api_key: "dg_backpressure_key".to_owned(),
+        endpoint_override: Some(format!("ws://{addr}/v1/listen")),
+        connect_timeout: Duration::from_millis(120),
+        reconnect_backoff_initial: Duration::from_millis(25),
+        reconnect_backoff_max: Duration::from_millis(50),
+        fallback_disconnect_threshold: Duration::from_millis(120),
+        ..CloudSttConfig::default()
+    };
+    let cloud = CloudWsSttProvider::new(cloud_cfg).expect("cloud");
+
+    let local_builder: LocalSttBuilder = Arc::new(|cfg: &SttSessionConfig| {
+        let provider = LocalSttProvider::new_with_components(
+            cfg.clone(),
+            Box::new(ScriptedVad::new()),
+            Box::new(ScriptedVad::new()),
+            Arc::new(SpyAsrBackend {
+                name: "moonshine-streaming-vi",
+                prefix: "local",
+            }),
+            None,
+        );
+        Ok(Box::new(provider))
+    });
+
+    let mut provider = AutoFallbackSttProvider::new(cloud, local_builder, None);
+    let mut rx = provider
+        .start("sess-full-chan", SttSessionConfig::default())
+        .await
+        .expect("start provider");
+
+    // Wait until the server has pushed 320 events (filling all 256 slots of outer_rx + blocking forwarder).
+    tokio::time::timeout(Duration::from_secs(3), burst_done.notified())
+        .await
+        .expect("server flood completes");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Deliberately DO NOT drain `rx` yet! Trigger Cloud disconnect -> DegradedExceeded -> Local switchover.
+    drop_notify.notify_waiters();
+    server_task.await.expect("server join");
+
+    // Failover MUST complete without stalling even while `rx` is full!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !provider.is_local_active() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "AutoFallbackSttProvider stalled during switchover while outer_rx was full"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // `push_audio` must ALSO succeed promptly (route.write() is not held across outer_tx.send).
+    let mut post_speech = vec![0.3_f32; 640];
+    post_speech.extend(vec![0.0_f32; 160]);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        provider.push_audio(SpeakerChannel::You, 2_000, &post_speech),
+    )
+    .await
+    .expect("push_audio must not stall when outer_rx is full")
+    .expect("push_audio succeeds on local");
+
+    // Now drain all Cloud + Local events and verify strict monotonic segment_id ordering.
+    let mut max_cloud_id = 0_u64;
+    let mut min_local_id = u64::MAX;
+    let mut local_count = 0usize;
+
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while local_count == 0 {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("drain timeout")
+            .expect("channel open");
+        if ev.engine == "deepgram-nova" {
+            max_cloud_id = max_cloud_id.max(ev.segment_id);
+        } else {
+            min_local_id = min_local_id.min(ev.segment_id);
+            local_count += 1;
+        }
+    }
+
+    assert!(max_cloud_id >= 256, "expected >=256 buffered cloud events");
+    assert!(
+        min_local_id > max_cloud_id,
+        "local segment_id {min_local_id} must be strictly > max cloud segment_id {max_cloud_id}"
+    );
+
+    provider.stop().await.expect("stop provider");
+}

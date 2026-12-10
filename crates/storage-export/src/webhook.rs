@@ -96,12 +96,12 @@ pub struct DispatchSummary {
 }
 
 /// Validates that a webhook endpoint URL uses `http` or `https`, contains a host,
-/// and embeds no plain-text password.
+/// and embeds no userinfo credentials (username or password).
 ///
 /// # Errors
 ///
 /// Returns [`StorageError::InvalidUrl`] if parsing fails, the scheme is unsupported,
-/// the host is absent, or a password is embedded in the URL.
+/// the host is absent, or a username or password is embedded in the URL.
 pub fn validate_webhook_url(raw_url: &str) -> Result<reqwest::Url, StorageError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -126,7 +126,7 @@ pub fn validate_webhook_url(raw_url: &str) -> Result<reqwest::Url, StorageError>
             "webhook URL must include a host".to_owned(),
         ));
     }
-    if parsed.password().is_some() {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(StorageError::InvalidUrl(
             "webhook URL must not embed credentials".to_owned(),
         ));
@@ -371,4 +371,27 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_webhook_url_rejects_username_only_and_password_userinfo() {
+        assert!(validate_webhook_url("https://hooks.example.com/meeting").is_ok());
+        assert!(validate_webhook_url("http://127.0.0.1:8080/hook").is_ok());
+
+        for bad in [
+            "https://secret_api_token@hooks.example.com/meeting",
+            "https://user:pass@hooks.example.com/meeting",
+            "http://token@localhost:9000/hook",
+        ] {
+            let err = validate_webhook_url(bad).unwrap_err();
+            assert!(
+                matches!(err, StorageError::InvalidUrl(_)),
+                "expected InvalidUrl for {bad:?}, got {err:?}"
+            );
+        }
+    }
 }

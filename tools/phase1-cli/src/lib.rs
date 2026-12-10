@@ -6,8 +6,10 @@ pub mod benchmark;
 
 #[doc(inline)]
 pub use benchmark::{
-    format_benchmark_report, run_phase1_benchmark, DspBenchmarkMetrics, Phase1BenchmarkReport,
-    ReplayBenchmarkMetrics, SherpaDllBenchmarkMetrics,
+    format_benchmark_report, format_full_benchmark_report, run_full_app_benchmark,
+    run_phase1_benchmark, CloudSttBenchmarkMetrics, DspBenchmarkMetrics, FullAppBenchmarkReport,
+    MetricsBenchmarkMetrics, Phase1BenchmarkReport, ReplayBenchmarkMetrics,
+    SherpaDllBenchmarkMetrics, StorageFtsBenchmarkMetrics,
 };
 
 use std::fmt::Write as _;

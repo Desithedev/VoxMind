@@ -3099,10 +3099,15 @@ dependencies = [
  "audio-capture",
  "clap",
  "core-types",
+ "futures-util",
  "hound",
+ "live-agent",
+ "serde_json",
+ "storage-export",
  "stt-engine",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

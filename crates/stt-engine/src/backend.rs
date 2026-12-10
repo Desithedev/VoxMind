@@ -89,7 +89,8 @@ impl SherpaMoonshineV2Backend {
     }
 
     /// Creates a Moonshine v2 recognizer from a directory containing
-    /// `encoder_model.onnx`, `decoder_model_merged.onnx`, and `tokens.txt`.
+    /// `encoder_model.onnx` / `decoder_model_merged.onnx` (or `.ort` flatbuffer equivalents)
+    /// and `tokens.txt`.
     ///
     /// # Errors
     ///
@@ -99,14 +100,28 @@ impl SherpaMoonshineV2Backend {
         engine_name: &'static str,
         num_threads: i32,
     ) -> Result<Self, SttError> {
+        let encoder_path = resolve_moonshine_artifact(model_dir, "encoder_model");
+        let decoder_path = resolve_moonshine_artifact(model_dir, "decoder_model_merged");
         Self::new(
-            &model_dir.join("encoder_model.onnx"),
-            &model_dir.join("decoder_model_merged.onnx"),
+            &encoder_path,
+            &decoder_path,
             &model_dir.join("tokens.txt"),
             engine_name,
             num_threads,
         )
     }
+}
+
+fn resolve_moonshine_artifact(model_dir: &Path, stem: &str) -> std::path::PathBuf {
+    let onnx = model_dir.join(format!("{stem}.onnx"));
+    if onnx.is_file() {
+        return onnx;
+    }
+    let ort = model_dir.join(format!("{stem}.ort"));
+    if ort.is_file() {
+        return ort;
+    }
+    onnx
 }
 
 impl LocalAsrBackend for SherpaMoonshineV2Backend {
@@ -419,5 +434,38 @@ mod tests {
         let ort_ver = sherpa_onnx::onnxruntime_version();
         assert!(!ver.is_empty());
         assert!(!ort_ver.is_empty());
+    }
+
+    #[test]
+    fn moonshine_from_model_dir_accepts_both_onnx_and_ort_layouts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // .ort layout (official csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized)
+        let ort_dir = dir.path().join("ort-model");
+        std::fs::create_dir_all(&ort_dir).expect("mkdir ort");
+        std::fs::write(ort_dir.join("encoder_model.ort"), b"stub-ort-enc").expect("write enc");
+        std::fs::write(ort_dir.join("decoder_model_merged.ort"), b"stub-ort-dec")
+            .expect("write dec");
+        std::fs::write(ort_dir.join("tokens.txt"), b"a 0\n").expect("write tokens");
+
+        // Must find the .ort artifacts and reach sherpa-onnx init (EngineInitFailed on stub bytes,
+        // NOT ModelFileMissing).
+        let err = super::SherpaMoonshineV2Backend::from_model_dir(&ort_dir, "moonshine-base-vi", 1)
+            .unwrap_err();
+        assert!(
+            matches!(err, super::SttError::EngineInitFailed(_)),
+            "expected EngineInitFailed after locating .ort files, got {err:?}"
+        );
+
+        // Missing artifacts must still report ModelFileMissing.
+        let empty_dir = dir.path().join("empty-model");
+        std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+        let miss =
+            super::SherpaMoonshineV2Backend::from_model_dir(&empty_dir, "moonshine-base-vi", 1)
+                .unwrap_err();
+        assert!(
+            matches!(miss, super::SttError::ModelFileMissing { .. }),
+            "expected ModelFileMissing for empty dir, got {miss:?}"
+        );
     }
 }

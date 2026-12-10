@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -225,7 +225,8 @@ impl TranscriptionProvider for AutoFallbackSttProvider {
         let threshold = cloud.config().fallback_disconnect_threshold;
         let health_rx = cloud.health_receiver();
         let (outer_tx, outer_rx) = mpsc::channel(TRANSCRIPT_CHANNEL_CAPACITY);
-        let forward_guard = Arc::new(AsyncMutex::new(ForwardGuard::new()));
+        let forward_guard = Arc::new(Mutex::new(ForwardGuard::new()));
+        let (switched_tx, switched_rx) = watch::channel(false);
         let local_active_flag = Arc::new(AtomicBool::new(false));
         let reconnect_buffer = Arc::new(Mutex::new(ReconnectBuffer::new(threshold)));
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -239,6 +240,7 @@ impl TranscriptionProvider for AutoFallbackSttProvider {
                     cloud_rx,
                     outer_tx.clone(),
                     Arc::clone(&forward_guard),
+                    switched_rx,
                 ));
 
                 let watcher_task = tokio::spawn(run_health_failover_watcher(WatcherParams {
@@ -252,6 +254,7 @@ impl TranscriptionProvider for AutoFallbackSttProvider {
                     local_active_flag: Arc::clone(&local_active_flag),
                     reconnect_buffer: Arc::clone(&reconnect_buffer),
                     forward_guard,
+                    switched_tx,
                     outer_tx: outer_tx.clone(),
                     local_forward_task: Arc::clone(&local_forward_task),
                     bg_cloud_stop_task: Arc::clone(&bg_cloud_stop_task),
@@ -451,7 +454,8 @@ struct WatcherParams {
     on_fallback: Option<FallbackNoticeCallback>,
     local_active_flag: Arc<AtomicBool>,
     reconnect_buffer: Arc<Mutex<ReconnectBuffer>>,
-    forward_guard: Arc<AsyncMutex<ForwardGuard>>,
+    forward_guard: Arc<Mutex<ForwardGuard>>,
+    switched_tx: watch::Sender<bool>,
     outer_tx: mpsc::Sender<TranscriptEvent>,
     local_forward_task: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
     bg_cloud_stop_task: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
@@ -567,10 +571,14 @@ async fn perform_atomic_switchover(
     }
 
     let offset = {
-        let mut fg = params.forward_guard.lock().await;
+        let mut fg = params
+            .forward_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         fg.switched_to_local = true;
         fg.next_safe_local_base
     };
+    let _ = params.switched_tx.send(true);
 
     let local_fwd = tokio::spawn(forward_local_events(
         local_rx,
@@ -613,13 +621,51 @@ async fn perform_atomic_switchover(
     true
 }
 
+async fn wait_until_switched(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn forward_cloud_events(
     mut cloud_rx: mpsc::Receiver<TranscriptEvent>,
     outer_tx: mpsc::Sender<TranscriptEvent>,
-    forward_guard: Arc<AsyncMutex<ForwardGuard>>,
+    forward_guard: Arc<Mutex<ForwardGuard>>,
+    mut switched_rx: watch::Receiver<bool>,
 ) {
-    while let Some(ev) = cloud_rx.recv().await {
-        let mut fg = forward_guard.lock().await;
+    loop {
+        let ev = tokio::select! {
+            biased;
+            () = wait_until_switched(&mut switched_rx) => break,
+            maybe_ev = cloud_rx.recv() => {
+                match maybe_ev {
+                    Some(ev) => ev,
+                    None => break,
+                }
+            }
+        };
+
+        // Reserve channel capacity without holding `forward_guard` so a full transcript channel
+        // never stalls `perform_atomic_switchover` or `push_audio`.
+        let permit = tokio::select! {
+            biased;
+            () = wait_until_switched(&mut switched_rx) => break,
+            res = outer_tx.reserve() => {
+                match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                }
+            }
+        };
+
+        // Synchronous critical section: `permit.send` never blocks or awaits, ensuring strict
+        // happens-before ordering between Cloud segment_id tracking and Local offset selection.
+        let mut fg = forward_guard.lock().unwrap_or_else(PoisonError::into_inner);
         if fg.switched_to_local {
             break;
         }
@@ -627,9 +673,7 @@ async fn forward_cloud_events(
         if next_base > fg.next_safe_local_base {
             fg.next_safe_local_base = next_base;
         }
-        if outer_tx.send(ev).await.is_err() {
-            break;
-        }
+        permit.send(ev);
     }
 }
 

@@ -19,9 +19,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use core_types::AudioDeviceInfo;
 use core_types::{LanguageMode, VietnameseLocalPipeline};
 use phase1_cli::{
-    format_benchmark_report, format_manifest_with_status, format_replay_summary,
-    format_transcript_line, replay_stereo_wav_with_provider, run_phase1_benchmark,
-    validate_output_wav_path,
+    format_benchmark_report, format_full_benchmark_report, format_manifest_with_status,
+    format_replay_summary, format_transcript_line, replay_stereo_wav_with_provider,
+    run_full_app_benchmark, run_phase1_benchmark, validate_output_wav_path,
 };
 use stt_engine::{LocalSttProvider, SttSessionConfig};
 
@@ -85,7 +85,7 @@ enum Commands {
         #[arg(long)]
         models_dir: Option<PathBuf>,
     },
-    /// Runs reproducible Phase 1 DSP, replay-wav + LocalSttProvider, and sherpa-onnx benchmarks.
+    /// Runs reproducible DSP, STT, live-agent, and SQLite FTS5 benchmarks.
     Benchmark {
         /// Simulated duration in seconds for the dual-channel AEC3 DSP benchmark.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=600))]
@@ -96,6 +96,15 @@ enum Commands {
         /// Optional path to `silero_vad.onnx` for benchmarking real Silero VAD throughput.
         #[arg(long)]
         silero_vad_model: Option<PathBuf>,
+        /// Also benchmark live-agent MetricsEngine, Cloud WS + Auto-Fallback, and SQLite WAL/FTS5.
+        #[arg(long, default_value_t = false)]
+        full: bool,
+        /// Number of 10 ms VAD frames processed by the live-agent MetricsEngine benchmark (`--full`).
+        #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(usize))]
+        metrics_frames: usize,
+        /// Number of meetings populated in the SQLite WAL/FTS5 corpus benchmark (`--full`).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(usize))]
+        corpus_meetings: usize,
     },
 }
 
@@ -186,12 +195,28 @@ async fn main() -> Result<()> {
             dsp_seconds,
             replay_seconds,
             silero_vad_model,
+            full,
+            metrics_frames,
+            corpus_meetings,
         } => {
-            let report =
-                run_phase1_benchmark(dsp_seconds, replay_seconds, silero_vad_model.as_deref())
-                    .await
-                    .context("Phase 1 benchmark failed")?;
-            print!("{}", format_benchmark_report(&report));
+            if full {
+                let report = run_full_app_benchmark(
+                    dsp_seconds,
+                    replay_seconds,
+                    silero_vad_model.as_deref(),
+                    metrics_frames,
+                    corpus_meetings,
+                )
+                .await
+                .context("Full-app benchmark failed")?;
+                print!("{}", format_full_benchmark_report(&report));
+            } else {
+                let report =
+                    run_phase1_benchmark(dsp_seconds, replay_seconds, silero_vad_model.as_deref())
+                        .await
+                        .context("Phase 1 benchmark failed")?;
+                print!("{}", format_benchmark_report(&report));
+            }
             Ok(())
         }
     }

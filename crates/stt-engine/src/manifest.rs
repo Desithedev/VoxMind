@@ -102,6 +102,13 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             display_name: "Moonshine Streaming Tiny Vietnamese".to_string(),
             license: ModelLicense::Mit,
             is_opt_in_non_commercial: false,
+            // Note: Upstream `moonshine-ai/moonshine-streaming-tiny-vi` (MIT) does not yet have
+            // an official 2-graph `csukuangfj/sherpa-onnx` export; the community ONNX mirror ships
+            // a 5-graph incremental export (`frontend/encoder/adapter/cross_kv/decoder_kv` +
+            // `tokenizer.json`). Keep the 2-graph `sherpa-onnx` filenames here so manually
+            // exported 2-graph packages drop in cleanly, while MIT `whisper-large-v3-turbo-int8`
+            // and opt-in `moonshine-base-vi` (`csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized`)
+            // remain directly loadable by `sherpa-onnx`.
             description: "Default commercial-safe MIT Vietnamese streaming/draft ASR (~34M params)"
                 .to_string(),
             approx_size_bytes: 68_000_000,
@@ -223,12 +230,12 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             source_repo: "moonshine-ai/moonshine-base-vi".to_string(),
             files: vec![
                 ModelFileSpec {
-                    relative_path: "encoder_model.onnx".to_string(),
+                    relative_path: "encoder_model.ort".to_string(),
                     download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/encoder_model.ort".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
-                    relative_path: "decoder_model_merged.onnx".to_string(),
+                    relative_path: "decoder_model_merged.ort".to_string(),
                     download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/decoder_model_merged.ort".to_string(),
                     sha256: None,
                 },
@@ -730,5 +737,36 @@ mod tests {
             matches!(empty_err, SttError::ModelFileEmpty { .. }),
             "expected ModelFileEmpty for 0-byte file, got {empty_err:?}"
         );
+    }
+
+    #[test]
+    fn moonshine_base_vi_preserves_upstream_ort_extensions() {
+        let entry = find_manifest_entry("moonshine-base-vi").expect("moonshine-base-vi");
+        let rel_paths: Vec<&str> = entry
+            .files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            rel_paths,
+            vec![
+                "encoder_model.ort",
+                "decoder_model_merged.ort",
+                "tokens.txt"
+            ]
+        );
+        for file in &entry.files {
+            let rel_ext = Path::new(&file.relative_path)
+                .extension()
+                .and_then(|e| e.to_str());
+            let url_ext = Path::new(&file.download_url)
+                .extension()
+                .and_then(|e| e.to_str());
+            assert_eq!(
+                rel_ext, url_ext,
+                "moonshine-base-vi file extension mismatch for {} vs {}",
+                file.relative_path, file.download_url
+            );
+        }
     }
 }

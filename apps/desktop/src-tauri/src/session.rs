@@ -2002,6 +2002,8 @@ impl SessionManager {
         &self,
         input: UpsertWebhookInput,
     ) -> Result<Vec<WebhookEndpointDto>, AppError> {
+        storage_export::validate_webhook_url(&input.url)?;
+
         if let Some(raw_secret) = input.secret {
             let trimmed = raw_secret.trim();
             if trimmed.is_empty() {
