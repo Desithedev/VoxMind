@@ -496,6 +496,7 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
                 ...state.session,
                 state: payload.state,
                 active_meeting_id: payload.meeting_id,
+                stt_mode: payload.stt_mode,
                 fallback_notice: payload.fallback_notice,
               }
             : null;

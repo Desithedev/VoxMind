@@ -9,6 +9,7 @@ import {
   meterPercent,
   sessionStateLabel,
   speakerLabel,
+  sttModeBadgeLabel,
 } from "../utils/format";
 
 function cardKindLabel(kind: CoachingCardKind): string {
@@ -60,6 +61,13 @@ export function LiveCallView() {
   const metrics = liveMetrics ?? session?.metrics ?? null;
   const isPaused = session?.state === "paused";
   const isFinalizing = session?.state === "finalizing";
+  const activeSttLabel = sttModeBadgeLabel(session?.stt_mode, session?.fallback_notice);
+  const sttPillClass =
+    activeSttLabel === "Cloud WS"
+      ? "pill-info"
+      : activeSttLabel === "Local (Fallback)"
+        ? "pill-warn"
+        : "";
   const hasTalkDuration =
     metrics !== null && metrics.you_talk_ms + metrics.them_talk_ms > 0;
   const youTalkRatioPct =
@@ -96,10 +104,15 @@ export function LiveCallView() {
             {sessionStateLabel(session?.state)}
           </span>
           <div>
-            <h2 className="live-title">{session?.active_title ?? "Cuộc họp trực tiếp"}</h2>
+            <div className="meta-line">
+              <h2 className="live-title">{session?.active_title ?? "Cuộc họp trực tiếp"}</h2>
+              <span className={`pill ${sttPillClass}`} aria-label="Trạng thái động cơ STT">
+                {activeSttLabel}
+              </span>
+            </div>
             {!compactMode && (
               <div className="meta-line">
-                <span>Chế độ: {session?.stt_mode === "cloud_ws" ? "Cloud WS" : "Local"}</span>
+                <span>Chế độ: {activeSttLabel}</span>
                 <span>Bạn: {meterPercent(audioMeters.you)}%</span>
                 <span>Họ: {meterPercent(audioMeters.them)}%</span>
               </div>

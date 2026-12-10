@@ -2,7 +2,7 @@
 
 use core_types::{
     AskAiTurnState, AudioMeterReading, CoachingCard, McpInvocationRecord, McpToolProposal,
-    MeetingMetrics, SessionState, TranscriptEvent,
+    MeetingMetrics, SessionState, SttMode, TranscriptEvent,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -69,6 +69,8 @@ pub struct SessionStateEvent {
     pub state: SessionState,
     /// Active meeting identifier associated with this transition, if any.
     pub meeting_id: Option<String>,
+    /// Active transcription mode (`local` or `cloud_ws`), updated live on failover.
+    pub stt_mode: SttMode,
     /// Optional fallback or non-fatal notice.
     pub fallback_notice: Option<String>,
     /// Optional error message when `state == Error`.
@@ -82,10 +84,18 @@ pub struct ModelDownloadProgressEvent {
     pub model_id: String,
     /// File currently being downloaded.
     pub file_name: String,
+    /// 1-based index of the current file within the model package.
+    pub file_index: u32,
+    /// Total number of files in the model package.
+    pub file_count: u32,
     /// Bytes received so far for this file.
     pub downloaded_bytes: u64,
     /// Total file size in bytes if known from `Content-Length`.
     pub total_bytes: Option<u64>,
+    /// Cumulative bytes downloaded across all files of this model so far.
+    pub overall_downloaded_bytes: u64,
+    /// Cumulative expected bytes across the model package if known.
+    pub overall_total_bytes: Option<u64>,
     /// Whether the entire model download finished successfully.
     pub completed: bool,
     /// Error message if download or verification failed.

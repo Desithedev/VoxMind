@@ -76,6 +76,7 @@ function makeDefaultSettings(overrides?: Partial<AppSettingsDto>): AppSettingsDt
       has_api_key: false,
     },
     cloud_stt_secret_ref: "cloud_stt_api_key",
+    cloud_stt_endpoint_override: null,
     has_cloud_stt_api_key: false,
     ...overrides,
   };
@@ -93,6 +94,9 @@ function makeModels(): ModelStatusDto[] {
       source_repo: "snakers4/silero-vad",
       installed: true,
       missing_files: [],
+      installed_bytes: 2_048_000,
+      verified_sha256: false,
+      file_hashes: {},
     },
     {
       id: "moonshine-tiny-vi",
@@ -104,6 +108,9 @@ function makeModels(): ModelStatusDto[] {
       source_repo: "usefulsensors/moonshine",
       installed: true,
       missing_files: [],
+      installed_bytes: 68_000_000,
+      verified_sha256: false,
+      file_hashes: {},
     },
     {
       id: "zipformer-vi-30m",
@@ -115,6 +122,9 @@ function makeModels(): ModelStatusDto[] {
       source_repo: "hynt/Zipformer-30M-RNNT-6000h",
       installed: false,
       missing_files: ["encoder.onnx"],
+      installed_bytes: 0,
+      verified_sha256: false,
+      file_hashes: {},
     },
   ];
 }
@@ -432,6 +442,57 @@ describe("useSessionStore", () => {
     expect(useSessionStore.getState().activeRoute).toBe("post_call");
     expect(useSessionStore.getState().activeMeetingDetail?.meeting.id).toBe("live-1");
     expect(capturedCommands).toContain("stop_meeting");
+  });
+
+  it("syncs stt_mode from cloud_ws to local when sessionStateEvent signals mid-call auto-fallback", async () => {
+    mockIPC(
+      (cmd, payload) => {
+        if (cmd === "start_meeting") {
+          const req = (payload as { request: StartMeetingRequest }).request;
+          return {
+            state: "recording",
+            active_meeting_id: "live-cloud-1",
+            active_title: req.title,
+            stt_mode: "cloud_ws",
+            language_mode: "vietnamese",
+            compact_mode: false,
+            fallback_notice: null,
+            recovered_meetings: [],
+            metrics: zeroMetrics,
+          } satisfies SessionSnapshotDto;
+        }
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+
+    unlistenFns.push(await useSessionStore.getState().bindEventListeners());
+    await useSessionStore.getState().startMeeting({
+      title: "Cloud Fallback Sync",
+      pre_call_brief: "",
+      stt_mode: "cloud_ws",
+      language_mode: "vietnamese",
+      vi_pipeline: null,
+      non_commercial_license_accepted: null,
+      input_device_id: null,
+      output_device_id: null,
+    });
+    expect(useSessionStore.getState().session?.stt_mode).toBe("cloud_ws");
+
+    await events.sessionStateEvent.emit({
+      state: "recording",
+      meeting_id: "live-cloud-1",
+      stt_mode: "local",
+      fallback_notice:
+        "Kết nối Cloud STT bị gián đoạn; đã tự động chuyển sang Local STT mà không gián đoạn ghi âm.",
+      error_message: null,
+    });
+
+    expect(useSessionStore.getState().session?.stt_mode).toBe("local");
+    expect(useSessionStore.getState().session?.fallback_notice).toContain(
+      "đã tự động chuyển sang Local STT",
+    );
+    expect(useSessionStore.getState().activeRoute).toBe("live_call");
   });
 });
 
@@ -780,5 +841,83 @@ describe("useSettingsStore & useIntelligenceStore", () => {
 
     await useSettingsStore.getState().deleteMcpServer("notion");
     expect(useSettingsStore.getState().mcpServers).toHaveLength(0);
+  });
+
+  it("handles multi-file model download progress, verifyModel, deleteModel, and cancelModelDownload", async () => {
+    const cancelledModels: string[] = [];
+    mockIPC(
+      (cmd, payload) => {
+        if (cmd === "verify_model") {
+          const modelId = (payload as { modelId: string }).modelId;
+          return {
+            ...makeModels()[0],
+            id: modelId,
+            installed: true,
+            verified_sha256: true,
+            installed_bytes: 2_300_000,
+            file_hashes: { "silero_vad.onnx": "abcdef0123456789abcdef0123456789" },
+          } satisfies ModelStatusDto;
+        }
+        if (cmd === "delete_model") {
+          const modelId = (payload as { modelId: string }).modelId;
+          return {
+            ...makeModels()[0],
+            id: modelId,
+            installed: false,
+            verified_sha256: false,
+            installed_bytes: 0,
+            missing_files: ["silero_vad.onnx"],
+            file_hashes: {},
+          } satisfies ModelStatusDto;
+        }
+        if (cmd === "cancel_model_download") {
+          const modelId = (payload as { modelId: string }).modelId;
+          cancelledModels.push(modelId);
+          return true;
+        }
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+
+    useSettingsStore.getState().hydrateFromBootstrap(makeDefaultSettings(), makeModels(), []);
+    unlistenFns.push(await useSettingsStore.getState().bindEventListeners());
+
+    await events.modelDownloadProgressEvent.emit({
+      model_id: "zipformer-vi-30m",
+      file_name: "encoder.onnx",
+      file_index: 1,
+      file_count: 4,
+      downloaded_bytes: 1_048_576,
+      total_bytes: 2_097_152,
+      overall_downloaded_bytes: 1_048_576,
+      overall_total_bytes: 8_388_608,
+      completed: false,
+      error: null,
+    });
+    expect(useSettingsStore.getState().downloadProgress["zipformer-vi-30m"]).toMatchObject({
+      file_index: 1,
+      file_count: 4,
+      overall_downloaded_bytes: 1_048_576,
+      overall_total_bytes: 8_388_608,
+    });
+
+    const verified = await useSettingsStore.getState().verifyModel("silero-vad");
+    expect(verified?.verified_sha256).toBe(true);
+    expect(
+      useSettingsStore.getState().models.find((m) => m.id === "silero-vad")?.file_hashes[
+        "silero_vad.onnx"
+      ],
+    ).toBe("abcdef0123456789abcdef0123456789");
+
+    const deleted = await useSettingsStore.getState().deleteModel("silero-vad");
+    expect(deleted?.installed).toBe(false);
+    expect(
+      useSettingsStore.getState().models.find((m) => m.id === "silero-vad")?.installed,
+    ).toBe(false);
+
+    const cancelled = await useSettingsStore.getState().cancelModelDownload("zipformer-vi-30m");
+    expect(cancelled).toBe(true);
+    expect(cancelledModels).toEqual(["zipformer-vi-30m"]);
   });
 });

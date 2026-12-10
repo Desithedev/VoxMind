@@ -79,6 +79,9 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             commands::save_settings,
             commands::list_models,
             commands::download_model,
+            commands::verify_model,
+            commands::delete_model,
+            commands::cancel_model_download,
             commands::set_compact_mode,
         ])
         .events(collect_events![

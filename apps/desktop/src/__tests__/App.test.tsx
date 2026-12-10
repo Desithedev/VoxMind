@@ -11,6 +11,8 @@ import {
   type McpServerDto,
   type McpServerTestResultDto,
   type MeetingMetrics,
+  type ModelStatusDto,
+  type SaveAppSettingsInput,
   type SetMcpToolPolicyInput,
   type UpsertMcpServerInput,
 } from "../bindings";
@@ -119,6 +121,7 @@ function makeBootstrap(mcpServers: McpServerDto[] = []): BootstrapStateDto {
         has_api_key: false,
       },
       cloud_stt_secret_ref: "cloud_stt_api_key",
+      cloud_stt_endpoint_override: null,
       has_cloud_stt_api_key: false,
     },
     audio_devices: { inputs: [], outputs: [] },
@@ -133,6 +136,9 @@ function makeBootstrap(mcpServers: McpServerDto[] = []): BootstrapStateDto {
         source_repo: "usefulsensors/moonshine",
         installed: true,
         missing_files: [],
+        installed_bytes: 68_000_000,
+        verified_sha256: false,
+        file_hashes: {},
       },
       {
         id: "zipformer-vi-30m",
@@ -144,6 +150,9 @@ function makeBootstrap(mcpServers: McpServerDto[] = []): BootstrapStateDto {
         source_repo: "hynt/Zipformer-30M-RNNT-6000h",
         installed: false,
         missing_files: ["encoder.onnx"],
+        installed_bytes: 0,
+        verified_sha256: false,
+        file_hashes: {},
       },
     ],
     webhooks: [],
@@ -529,6 +538,227 @@ describe("<App /> UI integration", () => {
       expect(compactCalls).toEqual([true]);
       expect(screen.getByRole("button", { name: "Mở rộng" })).toBeTruthy();
       expect(screen.queryByRole("navigation", { name: "Điều hướng chính" })).toBeNull();
+    });
+  });
+
+  it("renders PreCall readiness, Cloud->Local Auto-Fallback live badge, and Model Manager verify/delete/cancel/license-gate controls", async () => {
+    const boot = makeBootstrap();
+    boot.models = [
+      {
+        id: "silero-vad",
+        display_name: "Silero VAD v4/v5 ONNX",
+        license: "mit",
+        is_non_commercial: false,
+        description: "16 kHz VAD",
+        approx_size_bytes: 2_300_000,
+        source_repo: "k2-fsa/sherpa-onnx",
+        installed: true,
+        missing_files: [],
+        installed_bytes: 2_300_000,
+        verified_sha256: false,
+        file_hashes: {},
+      },
+      {
+        id: "moonshine-streaming-tiny-vi",
+        display_name: "Moonshine Streaming Tiny Vietnamese",
+        license: "mit",
+        is_non_commercial: false,
+        description: "MIT Vietnamese streaming ASR",
+        approx_size_bytes: 68_000_000,
+        source_repo: "moonshine-ai/moonshine-streaming-tiny-vi",
+        installed: false,
+        missing_files: ["encoder_model.onnx", "decoder_model_merged.onnx", "tokens.txt"],
+        installed_bytes: 0,
+        verified_sha256: false,
+        file_hashes: {},
+      },
+      {
+        id: "zipformer-30m-rnnt-streaming-6000h",
+        display_name: "Zipformer 30M RNNT Streaming Vietnamese (6000h)",
+        license: "cc_by_nc_nd40",
+        is_non_commercial: true,
+        description: "Opt-in non-commercial Vietnamese ASR",
+        approx_size_bytes: 120_000_000,
+        source_repo: "hynt/Zipformer-30M-RNNT-6000h",
+        installed: false,
+        missing_files: ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"],
+        installed_bytes: 0,
+        verified_sha256: false,
+        file_hashes: {},
+      },
+    ];
+
+    let savedEndpoint: string | null = null;
+    const cancelledIds: string[] = [];
+    let rejectPendingDownload: ((err: unknown) => void) | null = null;
+
+    mockIPC(
+      (cmd, payload) => {
+        switch (cmd) {
+          case "bootstrap_state":
+            return boot;
+          case "save_settings": {
+            const input = (payload as { input: SaveAppSettingsInput }).input;
+            savedEndpoint = input.settings.cloud_stt_endpoint_override ?? null;
+            boot.settings = {
+              ...input.settings,
+              has_cloud_stt_api_key:
+                input.cloud_stt_api_key !== null
+                  ? input.cloud_stt_api_key.trim().length > 0
+                  : input.settings.has_cloud_stt_api_key,
+            };
+            return boot.settings;
+          }
+          case "verify_model": {
+            const modelId = (payload as { modelId: string }).modelId;
+            const current = boot.models.find((m) => m.id === modelId) as ModelStatusDto;
+            const verified: ModelStatusDto = {
+              ...current,
+              installed: true,
+              verified_sha256: true,
+              file_hashes: { "silero_vad.onnx": "1234567890abcdef1234567890abcdef" },
+            };
+            boot.models = boot.models.map((m) => (m.id === modelId ? verified : m));
+            return verified;
+          }
+          case "delete_model": {
+            const modelId = (payload as { modelId: string }).modelId;
+            const current = boot.models.find((m) => m.id === modelId) as ModelStatusDto;
+            const removed: ModelStatusDto = {
+              ...current,
+              installed: false,
+              installed_bytes: 0,
+              verified_sha256: false,
+              missing_files: ["silero_vad.onnx"],
+              file_hashes: {},
+            };
+            boot.models = boot.models.map((m) => (m.id === modelId ? removed : m));
+            return removed;
+          }
+          case "download_model": {
+            return new Promise((_resolve, reject) => {
+              rejectPendingDownload = reject;
+            });
+          }
+          case "cancel_model_download": {
+            const modelId = (payload as { modelId: string }).modelId;
+            cancelledIds.push(modelId);
+            rejectPendingDownload?.({ kind: "stt", message: `download cancelled for ${modelId}` });
+            return true;
+          }
+          case "start_meeting": {
+            const req = (payload as { request: { title: string } }).request;
+            return {
+              state: "recording",
+              active_meeting_id: "live-cloud-p4",
+              active_title: req.title,
+              stt_mode: "cloud_ws",
+              language_mode: "vietnamese",
+              compact_mode: false,
+              fallback_notice: null,
+              recovered_meetings: [],
+              metrics: zeroMetrics,
+            };
+          }
+          case "set_compact_mode": {
+            const compact = (payload as { compact: boolean }).compact;
+            const cur = useSessionStore.getState().session;
+            return {
+              ...(cur ?? boot.session),
+              compact_mode: compact,
+            };
+          }
+          default:
+            return null;
+        }
+      },
+      { shouldMockEvents: true },
+    );
+
+    render(<App />);
+
+    // 1. PreCallView detects missing Local model & Cloud WS readiness.
+    await screen.findByText("Thiếu mô hình Local");
+    expect(screen.getByText(/Moonshine Streaming Tiny Vietnamese/i)).toBeTruthy();
+
+    const sttSelect = screen.getByLabelText("Chế độ STT");
+    fireEvent.change(sttSelect, { target: { value: "cloud_ws" } });
+    await screen.findByText("Thiếu Cloud STT API Key");
+    await screen.findByText("Auto-Fallback Local chưa đủ mô hình");
+
+    // Jump to Settings via quick button.
+    fireEvent.click(screen.getByRole("button", { name: "Cấu hình Cloud STT" }));
+    await screen.findByText(/Tự động dự phòng 5s/i);
+
+    // 2. Cloud STT endpoint override saves cleanly.
+    const endpointInput = screen.getByLabelText("Cloud STT Endpoint Override");
+    fireEvent.change(endpointInput, { target: { value: "wss://proxy.example.com/v1/listen" } });
+    fireEvent.click(screen.getByRole("button", { name: "Lưu cài đặt" }));
+    await waitFor(() => {
+      expect(savedEndpoint).toBe("wss://proxy.example.com/v1/listen");
+    });
+
+    // 3. Model Manager: Verify SHA-256 -> displays hash summary -> Delete removes model.
+    fireEvent.click(screen.getByRole("button", { name: "Xác thực SHA-256 silero-vad" }));
+    await screen.findByText("Đã xác thực SHA-256");
+    await screen.findByText(/SHA-256 \(1 tệp - Hợp lệ\)/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "Xóa mô hình silero-vad" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Xóa mô hình silero-vad" })).toBeNull();
+    });
+
+    // 4. Multi-file download progress & Cancel Download button.
+    const downloadBtns = screen.getAllByRole("button", { name: "Tải & xác thực SHA256" });
+    fireEvent.click(downloadBtns[1]); // moonshine-streaming-tiny-vi
+    await events.modelDownloadProgressEvent.emit({
+      model_id: "moonshine-streaming-tiny-vi",
+      file_name: "decoder_model_merged.onnx",
+      file_index: 2,
+      file_count: 3,
+      downloaded_bytes: 12_000_000,
+      total_bytes: 24_000_000,
+      overall_downloaded_bytes: 36_000_000,
+      overall_total_bytes: 68_000_000,
+      completed: false,
+      error: null,
+    });
+    await screen.findByText(/Tệp 2\/3: decoder_model_merged\.onnx/i);
+    fireEvent.click(screen.getByRole("button", { name: "Hủy tải moonshine-streaming-tiny-vi" }));
+    await waitFor(() => {
+      expect(cancelledIds).toEqual(["moonshine-streaming-tiny-vi"]);
+    });
+
+    // 5. Non-commercial license checkbox gate unlocks opt-in download.
+    fireEvent.click(screen.getByRole("tab", { name: "Opt-In Phi thương mại" }));
+    const blockedBtn = await screen.findByRole("button", { name: "Cần xác nhận giấy phép" });
+    expect((blockedBtn as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByLabelText("Tôi hiểu và chấp nhận điều khoản phi thương mại"));
+    await waitFor(() => {
+      const unlockedBtn = screen.getByRole("button", { name: "Tải & xác thực SHA256" });
+      expect((unlockedBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // 6. Start Cloud WS call -> live auto-fallback event switches badge to Local (Fallback) in standard and compact views.
+    fireEvent.click(screen.getByRole("tab", { name: "Chuẩn bị" }));
+    fireEvent.click(screen.getByRole("button", { name: /Bắt đầu ghi/i }));
+    await screen.findByText("Chế độ: Cloud WS");
+
+    await events.sessionStateEvent.emit({
+      state: "recording",
+      meeting_id: "live-cloud-p4",
+      stt_mode: "local",
+      fallback_notice:
+        "Kết nối Cloud STT bị gián đoạn; đã tự động chuyển sang Local STT mà không gián đoạn ghi âm.",
+      error_message: null,
+    });
+    await screen.findByText("Chế độ: Local (Fallback)");
+    await screen.findByText(/đã tự động chuyển sang Local STT/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "Thu gọn nổi" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Trạng thái động cơ STT").textContent).toBe("Local (Fallback)");
     });
   });
 });

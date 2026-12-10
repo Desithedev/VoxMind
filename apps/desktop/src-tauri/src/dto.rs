@@ -22,7 +22,7 @@ use storage_export::{
     MeetingDetail, MeetingRecord, MeetingSearchHit, WebhookDeliveryStatus, WebhookEndpoint,
     WebhookOutboxItem,
 };
-use stt_engine::{ModelLicense, ModelManifestEntry};
+use stt_engine::{ModelInstallReport, ModelLicense, ModelManifestEntry};
 
 /// Wire protocol dialect selectable for an LLM profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Type)]
@@ -130,6 +130,9 @@ pub struct AppSettingsDto {
     pub strong_llm: LlmProfileDto,
     /// Opaque credential reference for the cloud STT API key.
     pub cloud_stt_secret_ref: String,
+    /// Optional custom WebSocket endpoint URL overriding the cloud STT provider default (never stores secrets).
+    #[serde(default)]
+    pub cloud_stt_endpoint_override: Option<String>,
     /// Whether a cloud STT API key is currently present in OS credential storage.
     pub has_cloud_stt_api_key: bool,
 }
@@ -467,16 +470,18 @@ pub struct ModelStatusDto {
     pub installed: bool,
     /// List of missing or invalid file paths if not yet installed.
     pub missing_files: Vec<String>,
+    /// Total on-disk size in bytes of present required files.
+    pub installed_bytes: u64,
+    /// Whether SHA-256 checksums have been verified for all required files.
+    pub verified_sha256: bool,
+    /// Lowercase hexadecimal SHA-256 digests keyed by relative file path.
+    pub file_hashes: BTreeMap<String, String>,
 }
 
 impl ModelStatusDto {
-    /// Builds a [`ModelStatusDto`] from a manifest entry and validation summary.
+    /// Builds a [`ModelStatusDto`] from a manifest entry and [`ModelInstallReport`].
     #[must_use]
-    pub fn from_manifest(
-        entry: ModelManifestEntry,
-        installed: bool,
-        missing_files: Vec<String>,
-    ) -> Self {
+    pub fn from_manifest_and_report(entry: ModelManifestEntry, report: ModelInstallReport) -> Self {
         Self {
             id: entry.id,
             display_name: entry.display_name,
@@ -485,8 +490,11 @@ impl ModelStatusDto {
             description: entry.description,
             approx_size_bytes: entry.approx_size_bytes,
             source_repo: entry.source_repo,
-            installed,
-            missing_files,
+            installed: report.installed,
+            missing_files: report.missing_files,
+            installed_bytes: report.installed_bytes,
+            verified_sha256: report.verified_sha256,
+            file_hashes: report.file_hashes,
         }
     }
 }

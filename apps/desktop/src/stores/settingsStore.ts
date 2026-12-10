@@ -27,6 +27,8 @@ export interface SettingsStoreState {
   downloadProgress: Record<string, ModelDownloadProgressEvent>;
   activeModelTab: ModelCatalogTab;
   downloadingModelId: string | null;
+  verifyingModelId: string | null;
+  deletingModelId: string | null;
   loading: boolean;
   saving: boolean;
   error: string | null;
@@ -43,6 +45,9 @@ export interface SettingsStoreState {
   saveSettings: (input: SaveAppSettingsInput) => Promise<AppSettingsDto | null>;
   acceptNonCommercialLicense: (accepted: boolean) => Promise<AppSettingsDto | null>;
   downloadModel: (modelId: string) => Promise<ModelStatusDto | null>;
+  verifyModel: (modelId: string) => Promise<ModelStatusDto | null>;
+  deleteModel: (modelId: string) => Promise<ModelStatusDto | null>;
+  cancelModelDownload: (modelId: string) => Promise<boolean>;
   upsertWebhook: (input: UpsertWebhookInput) => Promise<WebhookEndpointDto[] | null>;
   deleteWebhook: (endpointId: string) => Promise<WebhookEndpointDto[] | null>;
   refreshMcpServers: () => Promise<McpServerDto[]>;
@@ -64,6 +69,8 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   downloadProgress: {},
   activeModelTab: "mit",
   downloadingModelId: null,
+  verifyingModelId: null,
+  deletingModelId: null,
   loading: false,
   saving: false,
   error: null,
@@ -135,17 +142,74 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   },
 
   downloadModel: async (modelId) => {
-    set({ downloadingModelId: modelId, error: null });
+    set((state) => {
+      const nextProgress = { ...state.downloadProgress };
+      delete nextProgress[modelId];
+      return {
+        downloadingModelId: modelId,
+        downloadProgress: nextProgress,
+        error: null,
+      };
+    });
     try {
       const updated = await commands.downloadModel(modelId);
       set((state) => ({
-        downloadingModelId: null,
+        downloadingModelId: state.downloadingModelId === modelId ? null : state.downloadingModelId,
         models: state.models.map((item) => (item.id === updated.id ? updated : item)),
       }));
       return updated;
     } catch (err) {
-      set({ downloadingModelId: null, error: formatAppError(err) });
+      set((state) => ({
+        downloadingModelId: state.downloadingModelId === modelId ? null : state.downloadingModelId,
+        error: formatAppError(err),
+      }));
       return null;
+    }
+  },
+
+  verifyModel: async (modelId) => {
+    set({ verifyingModelId: modelId, error: null });
+    try {
+      const updated = await commands.verifyModel(modelId);
+      set((state) => ({
+        verifyingModelId: null,
+        models: state.models.map((item) => (item.id === updated.id ? updated : item)),
+      }));
+      return updated;
+    } catch (err) {
+      set({ verifyingModelId: null, error: formatAppError(err) });
+      return null;
+    }
+  },
+
+  deleteModel: async (modelId) => {
+    set({ deletingModelId: modelId, error: null });
+    try {
+      const updated = await commands.deleteModel(modelId);
+      set((state) => {
+        const nextProgress = { ...state.downloadProgress };
+        delete nextProgress[modelId];
+        return {
+          deletingModelId: null,
+          downloadProgress: nextProgress,
+          models: state.models.map((item) => (item.id === updated.id ? updated : item)),
+        };
+      });
+      return updated;
+    } catch (err) {
+      set({ deletingModelId: null, error: formatAppError(err) });
+      return null;
+    }
+  },
+
+  cancelModelDownload: async (modelId) => {
+    set({ error: null });
+    try {
+      const cancelled = await commands.cancelModelDownload(modelId);
+      return Boolean(cancelled);
+    } catch (err) {
+      set({ error: formatAppError(err) });
+      return false;
     }
   },
 

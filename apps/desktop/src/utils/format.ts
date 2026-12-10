@@ -1,10 +1,13 @@
 import type {
   AudioMeterReading,
+  LanguageMode,
   McpInvocationOrigin,
   McpServerStateDto,
   SessionState,
   SpeakerChannel,
+  SttMode,
   ToolPolicyDto,
+  VietnameseLocalPipeline,
 } from "../bindings";
 
 /** Formats elapsed or relative milliseconds into `MM:SS` or `HH:MM:SS`. */
@@ -33,16 +36,74 @@ export function formatDateTime(epochMs: number): string {
   }).format(new Date(epochMs));
 }
 
-/** Formats byte counts into readable MB/GB sizes. */
+/** Formats byte counts into readable B/KB/MB/GB sizes. */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 MB";
+    return "0 B";
   }
+  const kb = 1024;
+  const mb = 1024 * 1024;
   const gb = 1024 * 1024 * 1024;
   if (bytes >= gb) {
     return `${(bytes / gb).toFixed(2)} GB`;
   }
-  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
+  if (bytes >= mb) {
+    return `${Math.max(1, Math.round(bytes / mb))} MB`;
+  }
+  if (bytes >= kb) {
+    return `${(bytes / kb).toFixed(1)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+/** Returns required local STT manifest model IDs matching `stt_engine::required_model_ids_for_config`. */
+export function requiredModelIdsForConfig(
+  language: LanguageMode,
+  viPipeline: VietnameseLocalPipeline,
+): string[] {
+  switch (language) {
+    case "vietnamese":
+      switch (viPipeline) {
+        case "mit_moonshine_streaming":
+          return ["silero-vad", "moonshine-streaming-tiny-vi"];
+        case "mit_moonshine_plus_whisper_turbo":
+          return ["silero-vad", "moonshine-streaming-tiny-vi", "whisper-large-v3-turbo-int8"];
+        case "opt_in_non_commercial_zipformer_moonshine":
+          return ["silero-vad", "zipformer-30m-rnnt-streaming-6000h", "moonshine-base-vi"];
+      }
+      break;
+    case "english":
+      return ["silero-vad", "whisper-small-en"];
+    case "bilingual":
+      return ["silero-vad", "whisper-large-v3-turbo-int8"];
+  }
+  return ["silero-vad", "moonshine-streaming-tiny-vi"];
+}
+
+/** Returns a live STT engine badge label, distinguishing Cloud->Local failover. */
+export function sttModeBadgeLabel(
+  sttMode: SttMode | undefined,
+  fallbackNotice: string | null | undefined,
+): string {
+  if (sttMode === "cloud_ws") {
+    return "Cloud WS";
+  }
+  if (
+    sttMode === "local" &&
+    fallbackNotice &&
+    /Cloud STT|Local STT|chuyển sang Local/i.test(fallbackNotice)
+  ) {
+    return "Local (Fallback)";
+  }
+  return "Local";
+}
+
+/** Formats a long SHA-256 hex digest into a compact display snippet. */
+export function shortSha256(hex: string): string {
+  if (hex.length <= 20) {
+    return hex;
+  }
+  return `${hex.slice(0, 12)}...${hex.slice(-8)}`;
 }
 
 /** Converts an RMS reading into a perceptually scaled 0-100 meter percentage. */

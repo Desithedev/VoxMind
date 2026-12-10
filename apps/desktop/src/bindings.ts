@@ -287,6 +287,32 @@ export const commands = {
 	 */
 	downloadModel: (modelId: string, options?: InvokeOptions) => __TAURI_INVOKE<ModelStatusDto>("download_model", { modelId }, options),
 	/**
+	 *  Verifies on-disk presence, non-zero size, and SHA-256 digests for a local STT model.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError::InvalidInput`], [`AppError::Stt`], or [`AppError::Internal`] on failure.
+	 */
+	verifyModel: (modelId: string, options?: InvokeOptions) => __TAURI_INVOKE<ModelStatusDto>("verify_model", { modelId }, options),
+	/**
+	 *  Safely deletes an installed local STT model directory inside `models_dir`.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError::InvalidInput`], [`AppError::Stt`], or [`AppError::Internal`] on failure.
+	 */
+	deleteModel: (modelId: string, options?: InvokeOptions) => __TAURI_INVOKE<ModelStatusDto>("delete_model", { modelId }, options),
+	/**
+	 *  Requests cooperative cancellation of an in-flight local STT model download.
+	 * 
+	 *  Returns `true` if an active download for `model_id` was signalled to cancel.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Currently infallible.
+	 */
+	cancelModelDownload: (modelId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_model_download", { modelId }, options),
+	/**
 	 *  Toggles compact always-on-top floating mode for the live call window and updates snapshot state.
 	 * 
 	 *  # Errors
@@ -390,6 +416,8 @@ export type AppSettingsDto = {
 	strong_llm: LlmProfileDto,
 	/**  Opaque credential reference for the cloud STT API key. */
 	cloud_stt_secret_ref: string,
+	/**  Optional custom WebSocket endpoint URL overriding the cloud STT provider default (never stores secrets). */
+	cloud_stt_endpoint_override?: string | null,
 	/**  Whether a cloud STT API key is currently present in OS credential storage. */
 	has_cloud_stt_api_key: boolean,
 };
@@ -872,10 +900,18 @@ export type ModelDownloadProgressEvent = {
 	model_id: string,
 	/**  File currently being downloaded. */
 	file_name: string,
+	/**  1-based index of the current file within the model package. */
+	file_index: number,
+	/**  Total number of files in the model package. */
+	file_count: number,
 	/**  Bytes received so far for this file. */
 	downloaded_bytes: number,
 	/**  Total file size in bytes if known from `Content-Length`. */
 	total_bytes: number | null,
+	/**  Cumulative bytes downloaded across all files of this model so far. */
+	overall_downloaded_bytes: number,
+	/**  Cumulative expected bytes across the model package if known. */
+	overall_total_bytes: number | null,
 	/**  Whether the entire model download finished successfully. */
 	completed: boolean,
 	/**  Error message if download or verification failed. */
@@ -911,6 +947,12 @@ export type ModelStatusDto = {
 	installed: boolean,
 	/**  List of missing or invalid file paths if not yet installed. */
 	missing_files: string[],
+	/**  Total on-disk size in bytes of present required files. */
+	installed_bytes: number,
+	/**  Whether SHA-256 checksums have been verified for all required files. */
+	verified_sha256: boolean,
+	/**  Lowercase hexadecimal SHA-256 digests keyed by relative file path. */
+	file_hashes: { [key in string]: string },
 };
 
 /**  Input payload for running an MCP tool manually during pre-call preparation. */
@@ -982,6 +1024,8 @@ export type SessionStateEvent = {
 	state: SessionState,
 	/**  Active meeting identifier associated with this transition, if any. */
 	meeting_id: string | null,
+	/**  Active transcription mode (`local` or `cloud_ws`), updated live on failover. */
+	stt_mode: SttMode,
 	/**  Optional fallback or non-fatal notice. */
 	fallback_notice: string | null,
 	/**  Optional error message when `state == Error`. */

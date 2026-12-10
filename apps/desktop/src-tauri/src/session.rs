@@ -1,7 +1,8 @@
 //! Session lifecycle state machine, audio/STT/storage/LLM orchestration, and settings persistence.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -13,7 +14,6 @@ use core_types::{
     McpInvocationRecord, McpToolProposal, MeetingMetrics, SessionState, SpeakerChannel, SttMode,
     SummaryDocument, TranscriptEvent, VietnameseLocalPipeline,
 };
-use futures_util::StreamExt;
 use live_agent::{
     canonicalize_json, AskAiTurnOutcome, ChatMessage, HybridLlmClient, LiveAgentEvent,
     LiveOrchestrator, LiveOrchestratorConfig, LlmCompletionRequest, PostCallSummarizer,
@@ -23,16 +23,17 @@ use mcp_host::{
     redact_secret as redact_mcp_secret, McpConfigFile, McpConnector, McpPoolConfig,
     McpServerConfig, McpServerPool, McpTransportConfig, RmcpConnector, MCP_CONFIG_FILE_NAME,
 };
-use sha2::{Digest, Sha256};
 use storage_export::{
     export_meeting_markdown, MeetingRepository, NewMeeting, SecretStore, WebhookDispatcher,
     WebhookEndpoint,
 };
 use stt_engine::{
-    default_model_manifest, find_manifest_entry, validate_model_dir, LocalSttProvider, SttError,
-    SttSessionConfig, TranscriptionProvider,
+    default_model_manifest, redact_secret as redact_stt_secret, validate_cloud_ws_url,
+    AutoFallbackSttProvider, CancelDownloadToken, CloudSttConfig, CloudWsSttProvider,
+    FallbackNoticeCallback, LocalSttBuilder, LocalSttProvider, ModelDownloadProgress,
+    ModelDownloadProgressFn, ModelManager, SttError, SttFallbackNotice, SttSessionConfig,
+    TranscriptionProvider,
 };
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -52,7 +53,7 @@ use crate::events::{
     SessionStateEvent, TranscriptStreamEvent,
 };
 
-const MODEL_DOWNLOAD_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_CLOUD_FALLBACK_THRESHOLD: Duration = Duration::from_secs(5);
 const METER_SPEECH_RMS_THRESHOLD: f32 = 0.015;
 const LIVE_INGEST_CHANNEL_CAPACITY: usize = 64;
 const LIVE_EVENT_FLUSH_CHANNEL_CAPACITY: usize = 16;
@@ -190,13 +191,16 @@ pub struct SessionManager {
     secrets: Arc<dyn SecretStore>,
     audio_backend: Arc<dyn AudioCaptureBackend>,
     stt_factory: Arc<dyn SttProviderFactory>,
+    model_manager: Mutex<ModelManager>,
+    active_downloads: Arc<Mutex<HashMap<String, CancelDownloadToken>>>,
+    cloud_fallback_threshold: Mutex<Duration>,
     llm_client: HybridLlmClient,
     mcp_pool: Arc<McpServerPool>,
     mcp_config: Mutex<McpConfigFile>,
     webhook_dispatcher: WebhookDispatcher,
     event_sink: Arc<dyn SessionEventSink>,
     settings: Mutex<AppSettingsDto>,
-    inner: Mutex<SessionInner>,
+    inner: Arc<Mutex<SessionInner>>,
     transition_gate: AsyncMutex<()>,
 }
 
@@ -261,6 +265,7 @@ impl SessionManager {
             recovered_records.into_iter().map(Into::into).collect();
 
         let llm_client = HybridLlmClient::new()?;
+        let model_manager = ModelManager::new()?;
         let webhook_dispatcher = WebhookDispatcher::new(repo.clone(), Arc::clone(&secrets))?;
         let mut settings = load_or_default_settings(&paths).await;
         refresh_secret_flags(&mut settings, secrets.as_ref());
@@ -301,15 +306,47 @@ impl SessionManager {
             secrets,
             audio_backend,
             stt_factory,
+            model_manager: Mutex::new(model_manager),
+            active_downloads: Arc::new(Mutex::new(HashMap::new())),
+            cloud_fallback_threshold: Mutex::new(DEFAULT_CLOUD_FALLBACK_THRESHOLD),
             llm_client,
             mcp_pool,
             mcp_config: Mutex::new(mcp_config),
             webhook_dispatcher,
             event_sink,
             settings: Mutex::new(settings),
-            inner: Mutex::new(inner),
+            inner: Arc::new(Mutex::new(inner)),
             transition_gate: AsyncMutex::new(()),
         })
+    }
+
+    /// Overrides the Cloud STT disconnect threshold before automatic failover to Local STT
+    /// (intended for fast deterministic integration tests).
+    pub fn set_cloud_fallback_threshold_for_test(&self, threshold: Duration) {
+        let mut guard = self
+            .cloud_fallback_threshold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = threshold;
+    }
+
+    /// Overrides the HTTP/HTTPS base URL used by [`ModelManager`] downloads
+    /// (intended for deterministic offline loopback tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Stt`] if `base_url` fails URL safety validation or HTTP client initialization.
+    pub fn set_model_download_base_url_for_test(
+        &self,
+        base_url: Option<String>,
+    ) -> Result<(), AppError> {
+        let next = ModelManager::with_manifest_and_base_url(default_model_manifest(), base_url)?;
+        let mut guard = self
+            .model_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = next;
+        Ok(())
     }
 
     /// Returns a synchronous snapshot of the current session state machine.
@@ -600,16 +637,6 @@ impl SessionManager {
             .non_commercial_license_accepted
             .unwrap_or(settings_snapshot.non_commercial_license_accepted);
 
-        let fallback_notice = if requested_stt == SttMode::CloudWs {
-            Some(
-                "Cloud WebSocket STT se kha dung o Phase 4; phien nay dang dung Local STT."
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
-        let effective_stt = SttMode::Local;
-
         let stt_cfg = SttSessionConfig {
             language,
             vi_pipeline,
@@ -627,14 +654,120 @@ impl SessionManager {
         };
         let started_at_ms = Utc::now().timestamp_millis();
 
-        let stt_factory = Arc::clone(&self.stt_factory);
-        let cfg_for_build = stt_cfg.clone();
-        let mut stt_provider =
-            tokio::task::spawn_blocking(move || stt_factory.create(&cfg_for_build))
-                .await
-                .map_err(|err| AppError::Internal(format!("STT init task failed: {err}")))??;
+        let startup_fallback_notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let startup_fell_back_to_local = Arc::new(AtomicBool::new(false));
 
-        let transcript_rx = stt_provider.start(&meeting_id, stt_cfg).await?;
+        let (mut stt_provider, transcript_rx, initial_effective_stt): (
+            Box<dyn TranscriptionProvider>,
+            mpsc::Receiver<TranscriptEvent>,
+            SttMode,
+        ) = if requested_stt == SttMode::CloudWs {
+            let cloud_api_key = self
+                .secrets
+                .get_secret(&settings_snapshot.cloud_stt_secret_ref)?
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| {
+                    AppError::InvalidInput(
+                        "Cloud WebSocket STT yêu cầu cấu hình Cloud STT API Key trong Cài đặt."
+                            .to_owned(),
+                    )
+                })?;
+
+            let endpoint_override = settings_snapshot
+                .cloud_stt_endpoint_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(ref endpoint) = endpoint_override {
+                validate_cloud_ws_url(endpoint)
+                    .map_err(|err| AppError::InvalidInput(err.to_string()))?;
+            }
+
+            let threshold = *self
+                .cloud_fallback_threshold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut cloud_cfg = CloudSttConfig {
+                provider: settings_snapshot.cloud_stt_provider,
+                api_key: cloud_api_key.clone(),
+                endpoint_override,
+                fallback_disconnect_threshold: threshold,
+                ..CloudSttConfig::default()
+            };
+            if threshold < cloud_cfg.reconnect_backoff_initial {
+                let fast_backoff = (threshold / 3).max(Duration::from_millis(15));
+                cloud_cfg.reconnect_backoff_initial = fast_backoff;
+                cloud_cfg.reconnect_backoff_max = threshold.max(fast_backoff);
+            }
+
+            let cloud_provider = CloudWsSttProvider::new(cloud_cfg)?;
+            let factory_for_fallback = Arc::clone(&self.stt_factory);
+            let local_builder: LocalSttBuilder =
+                Arc::new(move |cfg: &SttSessionConfig| factory_for_fallback.create(cfg));
+
+            let cb_inner = Arc::clone(&self.inner);
+            let cb_sink = Arc::clone(&self.event_sink);
+            let cb_meeting_id = meeting_id.clone();
+            let cb_startup_notice = Arc::clone(&startup_fallback_notice);
+            let cb_startup_local = Arc::clone(&startup_fell_back_to_local);
+            let cb_api_key = cloud_api_key;
+            let on_fallback: FallbackNoticeCallback = Arc::new(move |notice: SttFallbackNotice| {
+                let message = format_fallback_notice(&notice, &cb_api_key);
+                let emit_event = {
+                    let mut guard = cb_inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    let is_active_meeting = guard
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.meeting_id == cb_meeting_id);
+                    if is_active_meeting {
+                        if notice.local_active {
+                            guard.stt_mode = SttMode::Local;
+                        }
+                        guard.fallback_notice = Some(message);
+                        Some(SessionStateEvent {
+                            state: guard.state,
+                            meeting_id: Some(cb_meeting_id.clone()),
+                            stt_mode: guard.stt_mode,
+                            fallback_notice: guard.fallback_notice.clone(),
+                            error_message: None,
+                        })
+                    } else {
+                        if notice.local_active {
+                            cb_startup_local.store(true, Ordering::Release);
+                        }
+                        let mut startup = cb_startup_notice
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *startup = Some(message);
+                        None
+                    }
+                };
+                if let Some(ev) = emit_event {
+                    cb_sink.emit(SessionRuntimeEvent::SessionState(ev));
+                }
+            });
+
+            let mut auto_provider =
+                AutoFallbackSttProvider::new(cloud_provider, local_builder, Some(on_fallback));
+            let rx = auto_provider.start(&meeting_id, stt_cfg).await?;
+            let effective = if auto_provider.is_local_active() {
+                SttMode::Local
+            } else {
+                SttMode::CloudWs
+            };
+            (Box::new(auto_provider), rx, effective)
+        } else {
+            let stt_factory = Arc::clone(&self.stt_factory);
+            let cfg_for_build = stt_cfg.clone();
+            let mut provider =
+                tokio::task::spawn_blocking(move || stt_factory.create(&cfg_for_build))
+                    .await
+                    .map_err(|err| AppError::Internal(format!("STT init task failed: {err}")))??;
+            let rx = provider.start(&meeting_id, stt_cfg).await?;
+            (provider, rx, SttMode::Local)
+        };
 
         let wav_path = if settings_snapshot.record_audio_wav {
             Some(self.paths.recordings_dir.join(format!("{meeting_id}.wav")))
@@ -669,6 +802,12 @@ impl SessionManager {
             }
         };
 
+        let effective_stt_for_db = if startup_fell_back_to_local.load(Ordering::Acquire) {
+            SttMode::Local
+        } else {
+            initial_effective_stt
+        };
+
         let audio_path_str = wav_path.as_ref().map(|p| p.display().to_string());
         if let Err(err) = self
             .repo
@@ -676,7 +815,7 @@ impl SessionManager {
                 id: meeting_id.clone(),
                 title: title.clone(),
                 started_at: started_at_ms,
-                stt_mode: effective_stt,
+                stt_mode: effective_stt_for_db,
                 language_mode: language,
                 audio_path: audio_path_str,
                 pre_call_brief: req.pre_call_brief.clone(),
@@ -771,10 +910,19 @@ impl SessionManager {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let final_effective_stt = if startup_fell_back_to_local.load(Ordering::Acquire) {
+                SttMode::Local
+            } else {
+                initial_effective_stt
+            };
+            let initial_notice = startup_fallback_notice
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             guard.state = SessionState::Recording;
-            guard.stt_mode = effective_stt;
+            guard.stt_mode = final_effective_stt;
             guard.language_mode = language;
-            guard.fallback_notice = fallback_notice;
+            guard.fallback_notice = initial_notice;
             guard.metrics = MeetingMetrics::default();
             guard.active = Some(ActiveCallState {
                 meeting_id,
@@ -1962,6 +2110,17 @@ impl SessionManager {
         live_agent::validate_base_url(&next.fast_llm.base_url)?;
         live_agent::validate_base_url(&next.strong_llm.base_url)?;
 
+        next.cloud_stt_endpoint_override = next
+            .cloud_stt_endpoint_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref endpoint) = next.cloud_stt_endpoint_override {
+            validate_cloud_ws_url(endpoint)
+                .map_err(|err| AppError::InvalidInput(err.to_string()))?;
+        }
+
         apply_optional_secret(
             self.secrets.as_ref(),
             &next.fast_llm.secret_ref,
@@ -2017,30 +2176,54 @@ impl SessionManager {
                 .unwrap_or_else(PoisonError::into_inner)
                 .models_dir,
         );
-        default_model_manifest()
-            .into_iter()
-            .map(|entry| {
-                let mut missing = Vec::new();
-                let installed = match validate_model_dir(&entry, &models_dir, true) {
-                    Ok(_) => true,
-                    Err(_) => {
-                        let dir = models_dir.join(&entry.id);
-                        for f in &entry.files {
-                            let path = dir.join(&f.relative_path);
-                            let valid = path
-                                .metadata()
-                                .map(|m| m.is_file() && m.len() > 0)
-                                .unwrap_or(false);
-                            if !valid {
-                                missing.push(f.relative_path.clone());
-                            }
-                        }
-                        false
-                    }
-                };
-                ModelStatusDto::from_manifest(entry, installed, missing)
-            })
+        let manager = self
+            .model_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let reports = manager.list_models(&models_dir);
+        manager
+            .manifest()
+            .iter()
+            .cloned()
+            .zip(reports)
+            .map(|(entry, report)| ModelStatusDto::from_manifest_and_report(entry, report))
             .collect()
+    }
+
+    /// Verifies file presence, non-empty sizes, and SHA-256 checksums for `model_id` inside `models_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`AppError::InvalidInput`] if `model_id` is unknown in the manifest
+    /// - [`AppError::Stt`] if any file is missing, empty, traverses outside `models_dir`, or fails SHA-256 verification
+    /// - [`AppError::Internal`] if the blocking verification worker task fails
+    pub async fn verify_model(&self, model_id: &str) -> Result<ModelStatusDto, AppError> {
+        let manager = self
+            .model_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let entry = manager
+            .manifest()
+            .iter()
+            .find(|e| e.id == model_id)
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput(format!("unknown model id `{model_id}`")))?;
+        let models_dir = PathBuf::from(
+            &self
+                .settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .models_dir,
+        );
+        let id_owned = entry.id.clone();
+        let report =
+            tokio::task::spawn_blocking(move || manager.verify_model(&id_owned, &models_dir))
+                .await
+                .map_err(|err| AppError::Internal(format!("verify model task failed: {err}")))??;
+        Ok(ModelStatusDto::from_manifest_and_report(entry, report))
     }
 
     /// Downloads and validates a local STT model from its manifest repository into `models_dir`.
@@ -2048,11 +2231,20 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns:
-    /// - [`AppError::InvalidInput`] if `model_id` is unknown or contains unsafe path components
-    /// - [`AppError::Stt`] if downloading a non-commercial model without license acceptance or checksum fails
-    /// - [`AppError::Io`] or [`AppError::Internal`] if network or filesystem operations fail
+    /// - [`AppError::InvalidInput`] if `model_id` is unknown or already downloading
+    /// - [`AppError::Stt`] if downloading a non-commercial model without license acceptance, cancelled, or checksum/network fails
+    /// - [`AppError::Internal`] on unexpected runtime error
     pub async fn download_model(&self, model_id: &str) -> Result<ModelStatusDto, AppError> {
-        let entry = find_manifest_entry(model_id)
+        let manager = self
+            .model_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let entry = manager
+            .manifest()
+            .iter()
+            .find(|e| e.id == model_id)
+            .cloned()
             .ok_or_else(|| AppError::InvalidInput(format!("unknown model id `{model_id}`")))?;
 
         let (models_dir, license_accepted) = {
@@ -2063,106 +2255,135 @@ impl SessionManager {
             )
         };
 
-        if entry.is_opt_in_non_commercial && !license_accepted {
-            return Err(AppError::from(SttError::LicenseNotAccepted {
-                model_id: entry.id,
-            }));
+        let cancel_token = CancelDownloadToken::new();
+        {
+            let mut active = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if active.contains_key(&entry.id) {
+                return Err(AppError::InvalidInput(format!(
+                    "model `{}` download is already in progress",
+                    entry.id
+                )));
+            }
+            active.insert(entry.id.clone(), cancel_token.clone());
         }
+        let _active_guard = ActiveDownloadGuard {
+            map: Arc::clone(&self.active_downloads),
+            model_id: entry.id.clone(),
+        };
 
-        let target_dir = models_dir.join(&entry.id);
-        tokio::fs::create_dir_all(&target_dir).await?;
+        let sink = Arc::clone(&self.event_sink);
+        let progress_cb: ModelDownloadProgressFn = Arc::new(move |p: ModelDownloadProgress| {
+            sink.emit(SessionRuntimeEvent::ModelDownloadProgress(
+                ModelDownloadProgressEvent {
+                    model_id: p.model_id,
+                    file_name: p.file_name,
+                    file_index: p.file_index,
+                    file_count: p.file_count,
+                    downloaded_bytes: p.downloaded_bytes,
+                    total_bytes: p.total_bytes,
+                    overall_downloaded_bytes: p.overall_downloaded_bytes,
+                    overall_total_bytes: p.overall_total_bytes,
+                    completed: p.completed,
+                    error: None,
+                },
+            ));
+        });
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(MODEL_DOWNLOAD_TIMEOUT_SECS))
-            .build()
-            .map_err(|err| AppError::Internal(format!("HTTP client init failed: {err}")))?;
-
-        let file_count = entry.files.len();
-        for (idx, spec) in entry.files.iter().enumerate() {
-            validate_safe_rel_path(&spec.relative_path)?;
-            let dest_path = target_dir.join(&spec.relative_path);
-            if let Some(parent) = dest_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+        let file_count = u32::try_from(entry.files.len()).unwrap_or(u32::MAX);
+        match manager
+            .download_model(
+                &entry.id,
+                &models_dir,
+                license_accepted,
+                Some(cancel_token),
+                Some(progress_cb),
+            )
+            .await
+        {
+            Ok(report) => Ok(ModelStatusDto::from_manifest_and_report(entry, report)),
+            Err(err) => {
+                let err_msg = err.to_string();
+                self.emit_download_error(&entry.id, "", file_count, &err_msg);
+                Err(AppError::from(err))
             }
-            let tmp_path = dest_path.with_extension("download.tmp");
-            let url = format!(
-                "https://huggingface.co/{}/resolve/main/{}",
-                entry.source_repo, spec.relative_path
-            );
-
-            let resp = client.get(&url).send().await.map_err(|err| {
-                self.emit_download_error(&entry.id, &spec.relative_path, &err.to_string());
-                AppError::Internal(format!("download failed for {}: {err}", spec.relative_path))
-            })?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let msg = format!("HTTP {status} downloading {}", spec.relative_path);
-                self.emit_download_error(&entry.id, &spec.relative_path, &msg);
-                return Err(AppError::Internal(msg));
-            }
-
-            let total_bytes = resp.content_length();
-            let mut file = tokio::fs::File::create(&tmp_path).await?;
-            let mut hasher = Sha256::new();
-            let mut downloaded: u64 = 0;
-            let mut stream = resp.bytes_stream();
-
-            while let Some(chunk_res) = stream.next().await {
-                let chunk = chunk_res
-                    .map_err(|err| AppError::Internal(format!("download stream error: {err}")))?;
-                hasher.update(&chunk);
-                file.write_all(&chunk).await?;
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
-                self.event_sink
-                    .emit(SessionRuntimeEvent::ModelDownloadProgress(
-                        ModelDownloadProgressEvent {
-                            model_id: entry.id.clone(),
-                            file_name: spec.relative_path.clone(),
-                            downloaded_bytes: downloaded,
-                            total_bytes,
-                            completed: false,
-                            error: None,
-                        },
-                    ));
-            }
-            file.flush().await?;
-            drop(file);
-
-            if downloaded == 0 {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(AppError::from(SttError::ModelFileEmpty { path: dest_path }));
-            }
-
-            if let Some(expected) = &spec.sha256 {
-                let actual = format_sha256_hex(&hasher.finalize());
-                if !actual.eq_ignore_ascii_case(expected) {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return Err(AppError::from(SttError::ModelChecksumMismatch {
-                        path: dest_path,
-                        expected: expected.clone(),
-                        actual,
-                    }));
-                }
-            }
-
-            tokio::fs::rename(&tmp_path, &dest_path).await?;
-
-            self.event_sink
-                .emit(SessionRuntimeEvent::ModelDownloadProgress(
-                    ModelDownloadProgressEvent {
-                        model_id: entry.id.clone(),
-                        file_name: spec.relative_path.clone(),
-                        downloaded_bytes: downloaded,
-                        total_bytes,
-                        completed: idx + 1 == file_count,
-                        error: None,
-                    },
-                ));
         }
+    }
 
-        let _ = validate_model_dir(&entry, &models_dir, true)?;
-        Ok(ModelStatusDto::from_manifest(entry, true, Vec::new()))
+    /// Requests cooperative cancellation of an in-flight download for `model_id`.
+    ///
+    /// Returns `true` if a running download token was found and signalled.
+    #[must_use]
+    pub fn cancel_model_download(&self, model_id: &str) -> bool {
+        let token = {
+            let active = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            active.get(model_id).cloned()
+        };
+        if let Some(tok) = token {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Safely deletes `<models_dir>/<model_id>/` and returns its refreshed [`ModelStatusDto`].
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`AppError::InvalidInput`] if `model_id` is unknown in the manifest
+    /// - [`AppError::Stt`] if path containment or directory removal fails
+    /// - [`AppError::Internal`] if the blocking deletion task fails
+    pub async fn delete_model(&self, model_id: &str) -> Result<ModelStatusDto, AppError> {
+        let _ = self.cancel_model_download(model_id);
+        let manager = self
+            .model_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let entry = manager
+            .manifest()
+            .iter()
+            .find(|e| e.id == model_id)
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput(format!("unknown model id `{model_id}`")))?;
+        let models_dir = PathBuf::from(
+            &self
+                .settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .models_dir,
+        );
+        let id_owned = entry.id.clone();
+        let manager_for_del = manager.clone();
+        let dir_for_del = models_dir.clone();
+        tokio::task::spawn_blocking(move || manager_for_del.delete_model(&id_owned, &dir_for_del))
+            .await
+            .map_err(|err| AppError::Internal(format!("delete model task failed: {err}")))??;
+
+        let report = manager
+            .list_models(&models_dir)
+            .into_iter()
+            .find(|r| r.model_id == entry.id)
+            .unwrap_or_else(|| stt_engine::ModelInstallReport {
+                model_id: entry.id.clone(),
+                installed: false,
+                missing_files: entry
+                    .files
+                    .iter()
+                    .map(|f| f.relative_path.clone())
+                    .collect(),
+                installed_bytes: 0,
+                verified_sha256: false,
+                file_hashes: std::collections::BTreeMap::new(),
+            });
+        Ok(ModelStatusDto::from_manifest_and_report(entry, report))
     }
 
     async fn try_summarize_and_save(&self, meeting_id: &str) -> Option<String> {
@@ -2216,23 +2437,53 @@ impl SessionManager {
             .emit(SessionRuntimeEvent::SessionState(SessionStateEvent {
                 state: snap.state,
                 meeting_id: snap.active_meeting_id.clone(),
+                stt_mode: snap.stt_mode,
                 fallback_notice: snap.fallback_notice.clone(),
                 error_message,
             }));
     }
 
-    fn emit_download_error(&self, model_id: &str, file_name: &str, error: &str) {
+    fn emit_download_error(&self, model_id: &str, file_name: &str, file_count: u32, error: &str) {
         self.event_sink
             .emit(SessionRuntimeEvent::ModelDownloadProgress(
                 ModelDownloadProgressEvent {
                     model_id: model_id.to_owned(),
                     file_name: file_name.to_owned(),
+                    file_index: 0,
+                    file_count,
                     downloaded_bytes: 0,
                     total_bytes: None,
+                    overall_downloaded_bytes: 0,
+                    overall_total_bytes: None,
                     completed: false,
                     error: Some(error.to_owned()),
                 },
             ));
+    }
+}
+
+struct ActiveDownloadGuard {
+    map: Arc<Mutex<HashMap<String, CancelDownloadToken>>>,
+    model_id: String,
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&self.model_id);
+    }
+}
+
+fn format_fallback_notice(notice: &SttFallbackNotice, secret_for_redaction: &str) -> String {
+    let safe_reason = redact_stt_secret(&notice.reason, secret_for_redaction);
+    if notice.local_active {
+        format!(
+            "Kết nối Cloud STT bị gián đoạn ({safe_reason}); đã tự động chuyển sang Local STT mà không gián đoạn ghi âm."
+        )
+    } else {
+        format!(
+            "Kết nối Cloud STT bị gián đoạn và chưa sẵn sàng Local STT dự phòng ({safe_reason}); hệ thống tiếp tục thử kết nối lại Cloud STT."
+        )
     }
 }
 
@@ -2679,6 +2930,7 @@ fn default_settings(paths: &AppPaths) -> AppSettingsDto {
             has_api_key: false,
         },
         cloud_stt_secret_ref: "cloud-stt-api-key".to_owned(),
+        cloud_stt_endpoint_override: None,
         has_cloud_stt_api_key: false,
     }
 }
@@ -2731,31 +2983,6 @@ fn apply_optional_secret(
         secrets.set_secret(secret_ref, trimmed)?;
     }
     Ok(())
-}
-
-fn validate_safe_rel_path(rel: &str) -> Result<(), AppError> {
-    let p = Path::new(rel);
-    if rel.is_empty() || p.is_absolute() || rel.contains(':') || rel.contains('\0') {
-        return Err(AppError::InvalidInput(format!(
-            "unsafe model relative path `{rel}`"
-        )));
-    }
-    for comp in p.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return Err(AppError::InvalidInput(format!(
-                "unsafe path component in `{rel}`"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn format_sha256_hex(digest: &[u8]) -> String {
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 fn build_ask_ai_prompt(question: &str, transcript: &[TranscriptEvent]) -> String {

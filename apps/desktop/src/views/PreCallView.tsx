@@ -3,7 +3,12 @@ import type { LanguageMode, SttMode, VietnameseLocalPipeline } from "../bindings
 import { useIntelligenceStore } from "../stores/intelligenceStore";
 import { useSessionStore } from "../stores/sessionStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { formatDateTime, formatDurationMs, meterPercent } from "../utils/format";
+import {
+  formatDateTime,
+  formatDurationMs,
+  meterPercent,
+  requiredModelIdsForConfig,
+} from "../utils/format";
 
 export function PreCallView() {
   const session = useSessionStore((s) => s.session);
@@ -23,6 +28,7 @@ export function PreCallView() {
   const setRoute = useSessionStore((s) => s.setRoute);
 
   const settings = useSettingsStore((s) => s.settings);
+  const models = useSettingsStore((s) => s.models);
   const mcpServers = useSettingsStore((s) => s.mcpServers);
   const testingMcpServerId = useSettingsStore((s) => s.testingMcpServerId);
   const setActiveModelTab = useSettingsStore((s) => s.setActiveModelTab);
@@ -110,6 +116,27 @@ export function PreCallView() {
     sttMode === "local" &&
     viPipeline === "opt_in_non_commercial_zipformer_moonshine" &&
     !settings?.non_commercial_license_accepted;
+
+  const requiredLocalIds = requiredModelIdsForConfig(languageMode, viPipeline);
+  const modelById = new Map(models.map((m) => [m.id, m]));
+  const missingLocalModels = requiredLocalIds
+    .filter((id) => !modelById.get(id)?.installed)
+    .map((id) => ({
+      id,
+      name: modelById.get(id)?.display_name ?? id,
+      isNonCommercial:
+        modelById.get(id)?.is_non_commercial ??
+        (id === "zipformer-30m-rnnt-streaming-6000h" || id === "moonshine-base-vi"),
+    }));
+  const localModelsReady = missingLocalModels.length === 0;
+  const hasCloudApiKey = Boolean(settings?.has_cloud_stt_api_key);
+  const openModelManager = () => {
+    const needsNonCommercialTab =
+      missingLocalModels.some((m) => m.isNonCommercial) ||
+      viPipeline === "opt_in_non_commercial_zipformer_moonshine";
+    setActiveModelTab(needsNonCommercialTab ? "non_commercial" : "mit");
+    setRoute("settings");
+  };
 
   const youLevel = meterPercent(audioMeters.you);
   const themLevel = meterPercent(audioMeters.them);
@@ -378,6 +405,73 @@ export function PreCallView() {
                 </option>
               </select>
             </label>
+          </div>
+
+          <div
+            className={`readiness-box ${
+              sttMode === "cloud_ws"
+                ? hasCloudApiKey
+                  ? "readiness-ok"
+                  : "readiness-warn"
+                : localModelsReady
+                  ? "readiness-ok"
+                  : "readiness-warn"
+            }`}
+            aria-label="Trạng thái sẵn sàng STT"
+          >
+            {sttMode === "local" ? (
+              <>
+                <div className="readiness-details">
+                  <div className="meta-line">
+                    <span className={`pill ${localModelsReady ? "pill-ok" : "pill-warn"}`}>
+                      {localModelsReady ? "Local STT sẵn sàng" : "Thiếu mô hình Local"}
+                    </span>
+                    <span>Yêu cầu: {requiredLocalIds.join(", ")}</span>
+                  </div>
+                  {!localModelsReady && (
+                    <span>
+                      Chưa cài đặt: {missingLocalModels.map((m) => m.name).join(", ")}.
+                    </span>
+                  )}
+                </div>
+                {!localModelsReady && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={openModelManager}
+                  >
+                    Mở Quản lý mô hình
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="readiness-details">
+                  <div className="meta-line">
+                    <span className={`pill ${hasCloudApiKey ? "pill-ok" : "pill-warn"}`}>
+                      {hasCloudApiKey ? "Cloud WS sẵn sàng" : "Thiếu Cloud STT API Key"}
+                    </span>
+                    <span className={`pill ${localModelsReady ? "pill-ok" : "pill-warn"}`}>
+                      {localModelsReady
+                        ? "Auto-Fallback Local sẵn sàng"
+                        : "Auto-Fallback Local chưa đủ mô hình"}
+                    </span>
+                  </div>
+                  <span>
+                    {hasCloudApiKey
+                      ? "Tự động chuyển sang Local STT nếu kết nối Cloud WebSocket gián đoạn quá 5 giây."
+                      : "Cần lưu Cloud STT API Key trong Cài đặt trước khi khởi chạy chế độ Cloud WS."}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={openModelManager}
+                >
+                  {hasCloudApiKey ? "Quản lý mô hình dự phòng" : "Cấu hình Cloud STT"}
+                </button>
+              </>
+            )}
           </div>
 
           {needsLicenseAccept && (

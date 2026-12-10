@@ -22,7 +22,7 @@ use mcp_host::{
     McpConnector, McpError, McpServerConfig, McpToolCallResult, McpToolDescriptor,
     McpTransportClient, ToolPolicy,
 };
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use storage_export::{MeetingRepository, MemorySecretStore, NewMeeting, SecretStore};
 use stt_engine::{SttError, SttSessionConfig, TranscriptionProvider};
 use tempfile::tempdir;
@@ -417,6 +417,7 @@ async fn test_session_manager_state_transitions_and_crash_recovery() {
                     has_api_key: false,
                 },
                 cloud_stt_secret_ref: "cloud-stt-api-key".to_owned(),
+                cloud_stt_endpoint_override: None,
                 has_cloud_stt_api_key: false,
             },
             fast_llm_api_key: Some(raw_llm_key.to_owned()),
@@ -639,6 +640,9 @@ fn test_tauri_specta_exports_valid_typescript_bindings() {
         "retryWebhook",
         "searchMeetings",
         "downloadModel",
+        "verifyModel",
+        "deleteModel",
+        "cancelModelDownload",
         "saveSettings",
         "listAudioDevices",
         "setCompactMode",
@@ -670,6 +674,15 @@ fn test_tauri_specta_exports_valid_typescript_bindings() {
         "UpsertMcpServerInput",
         "SetMcpToolPolicyInput",
         "RunPreCallMcpToolInput",
+        "cloud_stt_endpoint_override?: string | null",
+        "stt_mode: SttMode",
+        "installed_bytes: number",
+        "verified_sha256: boolean",
+        "file_hashes:",
+        "file_index: number",
+        "file_count: number",
+        "overall_downloaded_bytes: number",
+        "overall_total_bytes: number | null",
         "has_api_key: boolean",
         "has_secret: boolean",
         "has_auth_token: boolean",
@@ -907,6 +920,7 @@ fn make_test_settings(paths: &AppPaths, llm_url: &str) -> AppSettingsDto {
             has_api_key: false,
         },
         cloud_stt_secret_ref: "cloud-stt-api-key".to_owned(),
+        cloud_stt_endpoint_override: None,
         has_cloud_stt_api_key: false,
     }
 }
@@ -1618,4 +1632,854 @@ async fn test_mcp_server_crud_policy_pre_call_and_zero_leaked_tokens() {
         .get_secret("mcp_notion_bearer")
         .expect("secret check")
         .is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Task P4-2 integration helpers & tests
+// ---------------------------------------------------------------------------
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0_u32; 80];
+        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1_u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0_u8; 20];
+    for (idx, word) in h.iter().enumerate() {
+        out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn ws_accept_header(sec_ws_key: &str) -> String {
+    let mut combined = String::with_capacity(sec_ws_key.len() + 36);
+    combined.push_str(sec_ws_key.trim());
+    combined.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64_encode(&sha1_digest(combined.as_bytes()))
+}
+
+async fn write_ws_server_frame(
+    stream: &mut tokio::net::TcpStream,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | (opcode & 0x0F));
+    if payload.len() <= 125 {
+        header.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        header.push(126);
+        header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    stream.write_all(&header).await?;
+    stream.write_all(payload).await?;
+    stream.flush().await
+}
+
+async fn read_ws_client_frame(
+    stream: &mut tokio::net::TcpStream,
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut head = [0_u8; 2];
+    if let Err(err) = stream.read_exact(&mut head).await {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let opcode = head[0] & 0x0F;
+    let masked = (head[1] & 0x80) != 0;
+    let len_code = head[1] & 0x7F;
+    let payload_len: usize = if len_code <= 125 {
+        len_code as usize
+    } else if len_code == 126 {
+        let mut ext = [0_u8; 2];
+        stream.read_exact(&mut ext).await?;
+        u16::from_be_bytes(ext) as usize
+    } else {
+        let mut ext = [0_u8; 8];
+        stream.read_exact(&mut ext).await?;
+        u64::from_be_bytes(ext) as usize
+    };
+    let mut mask_key = [0_u8; 4];
+    if masked {
+        stream.read_exact(&mut mask_key).await?;
+    }
+    let mut payload = vec![0_u8; payload_len];
+    if payload_len > 0 {
+        stream.read_exact(&mut payload).await?;
+    }
+    if masked {
+        for (idx, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask_key[idx % 4];
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
+
+fn pcm16_has_speech_energy(pcm16_le: &[u8]) -> bool {
+    pcm16_le.as_chunks::<2>().0.iter().any(|&pair| {
+        let sample = i16::from_le_bytes(pair);
+        sample.saturating_abs() > 800
+    })
+}
+
+async fn spawn_mock_deepgram_ws_server() -> std::io::Result<(
+    String,
+    Arc<Mutex<Vec<Option<String>>>>,
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+)> {
+    // Sanity-check RFC 6455 accept vector once.
+    assert_eq!(
+        ws_accept_header("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let seen_auth = Arc::new(Mutex::new(Vec::new()));
+    let seen_auth_bg = Arc::clone(&seen_auth);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        let mut child_handles = Vec::new();
+        loop {
+            let accept_res = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accept_res else {
+                break;
+            };
+            let auth_log = Arc::clone(&seen_auth_bg);
+            let mut conn_shutdown = shutdown_rx.clone();
+            let child = tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0_u8; 2048];
+                let header_end = loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&req_buf[..header_end]);
+                let mut ws_key = None;
+                let mut auth_hdr = None;
+                for line in head_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                            ws_key = Some(v.trim().to_owned());
+                        } else if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth_hdr = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                let Some(key) = ws_key else {
+                    return;
+                };
+                if let Ok(mut guard) = auth_log.lock() {
+                    guard.push(auth_hdr);
+                }
+                let accept = ws_accept_header(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                if stream.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+
+                let mut sent_cloud_transcript = false;
+                loop {
+                    let frame_res = tokio::select! {
+                        _ = conn_shutdown.changed() => {
+                            if *conn_shutdown.borrow() {
+                                let _ = stream.shutdown().await;
+                                break;
+                            }
+                            continue;
+                        }
+                        res = read_ws_client_frame(&mut stream) => res,
+                    };
+                    let Ok(Some((opcode, payload))) = frame_res else {
+                        break;
+                    };
+                    match opcode {
+                        0x02 => {
+                            if !sent_cloud_transcript && pcm16_has_speech_energy(&payload) {
+                                sent_cloud_transcript = true;
+                                let partial = serde_json::json!({
+                                    "type": "Results",
+                                    "start": 0.1,
+                                    "duration": 0.2,
+                                    "is_final": false,
+                                    "channel": {
+                                        "alternatives": [{
+                                            "transcript": "Cloud dang nhan dien"
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let _ =
+                                    write_ws_server_frame(&mut stream, 0x01, partial.as_bytes())
+                                        .await;
+
+                                let final_msg = serde_json::json!({
+                                    "type": "Results",
+                                    "start": 0.1,
+                                    "duration": 0.5,
+                                    "is_final": true,
+                                    "channel": {
+                                        "alternatives": [{
+                                            "transcript": "Cloud xin chao tu Deepgram Nova"
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let _ =
+                                    write_ws_server_frame(&mut stream, 0x01, final_msg.as_bytes())
+                                        .await;
+                            }
+                        }
+                        0x08 => {
+                            let _ = write_ws_server_frame(&mut stream, 0x08, &[]).await;
+                            break;
+                        }
+                        0x09 => {
+                            let _ = write_ws_server_frame(&mut stream, 0x0A, &payload).await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            child_handles.push(child);
+        }
+        drop(listener);
+        for child in child_handles {
+            let _ = child.await;
+        }
+    });
+
+    Ok((
+        format!("ws://{addr}/v1/listen"),
+        seen_auth,
+        shutdown_tx,
+        handle,
+    ))
+}
+
+#[tokio::test]
+async fn test_cloud_ws_stt_streaming_and_auto_fallback_to_local_mid_call() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+
+    let (llm_url, llm_handle) = spawn_mock_llm_server().await.expect("mock llm");
+    let (ws_url, seen_auth, ws_shutdown_tx, ws_server_handle) = spawn_mock_deepgram_ws_server()
+        .await
+        .expect("mock deepgram ws");
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let audio_backend = Arc::new(MockAudioBackend::new(
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        48_000,
+    ));
+    let saw_local_audio = Arc::new(AtomicBool::new(false));
+    let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(FakeSttFactory {
+        saw_audio: Arc::clone(&saw_local_audio),
+    });
+    let sink = Arc::new(RecordingEventSink::default());
+
+    let manager = SessionManager::initialize(
+        paths.clone(),
+        Arc::clone(&secrets),
+        audio_backend.clone(),
+        stt_factory,
+        sink.clone(),
+    )
+    .await
+    .expect("init manager");
+    manager.set_cloud_fallback_threshold_for_test(Duration::from_millis(150));
+
+    // Reject insecure remote plaintext ws:// endpoint override.
+    let mut bad_settings = make_test_settings(&paths, &llm_url);
+    bad_settings.cloud_stt_endpoint_override = Some("ws://api.deepgram.com/v1/listen".to_owned());
+    let bad_url_err = manager
+        .save_settings(SaveAppSettingsInput {
+            settings: bad_settings,
+            fast_llm_api_key: None,
+            strong_llm_api_key: None,
+            cloud_stt_api_key: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_url_err, AppError::InvalidInput(_)));
+
+    // Starting CloudWs without an API key must fail cleanly with InvalidInput.
+    let missing_key_err = manager
+        .start_meeting(StartMeetingRequest {
+            title: "Missing key".to_owned(),
+            pre_call_brief: String::new(),
+            stt_mode: Some(SttMode::CloudWs),
+            language_mode: Some(LanguageMode::Vietnamese),
+            vi_pipeline: None,
+            non_commercial_license_accepted: None,
+            input_device_id: None,
+            output_device_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_key_err, AppError::InvalidInput(_)));
+
+    // Save valid CloudWs settings + API key exclusively in SecretStore.
+    let raw_cloud_key = "dg-super-secret-cloud-stt-key-4242";
+    let mut cloud_settings = make_test_settings(&paths, &llm_url);
+    cloud_settings.stt_mode = SttMode::CloudWs;
+    cloud_settings.cloud_stt_endpoint_override = Some(ws_url.clone());
+
+    let saved = manager
+        .save_settings(SaveAppSettingsInput {
+            settings: cloud_settings,
+            fast_llm_api_key: Some("sk-fast-p4".to_owned()),
+            strong_llm_api_key: Some("sk-strong-p4".to_owned()),
+            cloud_stt_api_key: Some(raw_cloud_key.to_owned()),
+        })
+        .await
+        .expect("save cloud settings");
+    assert!(saved.has_cloud_stt_api_key);
+    assert_eq!(
+        saved.cloud_stt_endpoint_override.as_deref(),
+        Some(ws_url.as_str())
+    );
+    let persisted_settings_disk =
+        std::fs::read_to_string(paths.settings_path()).expect("read settings.json");
+    assert!(!persisted_settings_disk.contains(raw_cloud_key));
+
+    // Start CloudWs meeting -> must start in CloudWs mode with no placeholder notice.
+    let started = manager
+        .start_meeting(StartMeetingRequest {
+            title: "Cuoc hop Cloud WS + Auto-Fallback".to_owned(),
+            pre_call_brief: "Kiem tra failover tu dong".to_owned(),
+            stt_mode: Some(SttMode::CloudWs),
+            language_mode: Some(LanguageMode::Vietnamese),
+            vi_pipeline: None,
+            non_commercial_license_accepted: None,
+            input_device_id: None,
+            output_device_id: None,
+        })
+        .await
+        .expect("start cloud ws meeting");
+    assert_eq!(started.state, SessionState::Recording);
+    assert_eq!(started.stt_mode, SttMode::CloudWs);
+    assert!(started.fallback_notice.is_none());
+    let meeting_id = started.active_meeting_id.clone().expect("meeting id");
+
+    // Verify dual-channel connections sent Deepgram Authorization header.
+    let auth_headers = seen_auth.lock().expect("auth lock").clone();
+    assert!(
+        auth_headers
+            .iter()
+            .any(|h| h.as_deref() == Some(&format!("Token {raw_cloud_key}"))),
+        "expected Token auth header, got {auth_headers:?}"
+    );
+
+    // Push speech on You channel -> assert Cloud Deepgram transcript streams in.
+    let speech_1 = sine_wave(440.0, 48_000, 9_600, 0.4);
+    audio_backend.push_mock_samples(SpeakerChannel::You, &speech_1);
+
+    let cloud_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let emitted = sink.snapshot();
+        let has_cloud_final = emitted.iter().any(|ev| {
+            matches!(
+                ev,
+                SessionRuntimeEvent::Transcript(t)
+                    if t.segment.is_final
+                        && t.segment.engine == "deepgram-nova"
+                        && t.segment.text.contains("Cloud xin chao tu Deepgram Nova")
+            )
+        });
+        if has_cloud_final {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cloud_deadline,
+            "timed out waiting for Cloud Deepgram transcript"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Abruptly kill the Cloud WS server mid-call -> trigger Auto-Fallback to Local STT!
+    let _ = ws_shutdown_tx.send(true);
+    let _ = ws_server_handle.await;
+
+    let fallback_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let emitted = sink.snapshot();
+        let saw_fallback_event = emitted.iter().any(|ev| {
+            matches!(
+                ev,
+                SessionRuntimeEvent::SessionState(s)
+                    if s.meeting_id.as_deref() == Some(meeting_id.as_str())
+                        && s.stt_mode == SttMode::Local
+                        && s.fallback_notice.is_some()
+            )
+        });
+        if saw_fallback_event {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < fallback_deadline,
+            "timed out waiting for SessionStateEvent failover to Local"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let snap_after_fallback = manager.session_snapshot();
+    assert_eq!(snap_after_fallback.stt_mode, SttMode::Local);
+    assert!(snap_after_fallback.fallback_notice.is_some());
+
+    // Push fresh speech after failover -> Local STT must pick up seamlessly without interrupting capture.
+    let speech_2 = sine_wave(520.0, 48_000, 9_600, 0.4);
+    audio_backend.push_mock_samples(SpeakerChannel::You, &speech_2);
+
+    let local_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let emitted = sink.snapshot();
+        let has_local_final = emitted.iter().any(|ev| {
+            matches!(
+                ev,
+                SessionRuntimeEvent::Transcript(t)
+                    if t.segment.is_final
+                        && t.segment.engine == "fake-stt"
+                        && t.segment.text.contains("Xin chao quy khach hang doanh nghiep")
+            )
+        });
+        if has_local_final {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < local_deadline,
+            "timed out waiting for Local STT transcript after failover"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Stop meeting -> verify SQLite and Markdown contain BOTH Cloud and Local segments with unique segment_ids and zero secret leak.
+    let detail = manager.stop_meeting().await.expect("stop meeting");
+    assert_eq!(detail.meeting.status, SessionState::Completed);
+
+    let cloud_segs: Vec<_> = detail
+        .transcript
+        .iter()
+        .filter(|s| s.engine == "deepgram-nova")
+        .collect();
+    let local_segs: Vec<_> = detail
+        .transcript
+        .iter()
+        .filter(|s| s.engine == "fake-stt")
+        .collect();
+    assert!(!cloud_segs.is_empty(), "expected persisted Cloud segments");
+    assert!(!local_segs.is_empty(), "expected persisted Local segments");
+
+    let mut unique_ids = std::collections::BTreeSet::new();
+    for seg in &detail.transcript {
+        assert!(
+            unique_ids.insert(seg.segment_id),
+            "segment_id collision detected across Cloud->Local failover: {}",
+            seg.segment_id
+        );
+    }
+
+    let exported = manager
+        .export_markdown(&meeting_id, None)
+        .await
+        .expect("export markdown");
+    assert!(exported
+        .markdown
+        .contains("Cloud xin chao tu Deepgram Nova"));
+    assert!(exported
+        .markdown
+        .contains("Xin chao quy khach hang doanh nghiep"));
+    assert!(!exported.markdown.contains('\u{00B7}'));
+    assert!(!exported.markdown.contains(raw_cloud_key));
+
+    let detail_json = serde_json::to_string(&detail).expect("ser detail");
+    assert!(!detail_json.contains(raw_cloud_key));
+    let events_dbg = format!("{:?}", sink.snapshot());
+    assert!(
+        !events_dbg.contains(raw_cloud_key),
+        "raw cloud API key leaked in runtime events"
+    );
+
+    llm_handle.abort();
+}
+
+fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+}
+
+async fn spawn_mock_model_http_server(
+    files: Arc<BTreeMap<String, Vec<u8>>>,
+    slow_path_prefix: Option<String>,
+) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let table = Arc::clone(&files);
+            let slow = slow_path_prefix.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                if let Some(body) = table.get(path) {
+                    let is_slow = slow.as_deref().is_some_and(|p| path.starts_with(p));
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if is_slow {
+                        for chunk in body.chunks(64) {
+                            if stream.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            let _ = stream.flush().await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    } else {
+                        let _ = stream.write_all(body).await;
+                    }
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Ok((format!("http://{addr}"), handle))
+}
+
+#[tokio::test]
+async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+
+    let mut served_files = BTreeMap::new();
+    // MIT multi-file model: moonshine-streaming-tiny-vi (3 files)
+    let enc_bytes = b"mock-moonshine-encoder-onnx-weights-v1".to_vec();
+    let dec_bytes = b"mock-moonshine-decoder-onnx-weights-v1".to_vec();
+    let tok_bytes = b"mock-moonshine-tokens-txt-v1".to_vec();
+    served_files.insert(
+        "/moonshine-streaming-tiny-vi/encoder_model.onnx".to_owned(),
+        enc_bytes.clone(),
+    );
+    served_files.insert(
+        "/moonshine-streaming-tiny-vi/decoder_model_merged.onnx".to_owned(),
+        dec_bytes.clone(),
+    );
+    served_files.insert(
+        "/moonshine-streaming-tiny-vi/tokens.txt".to_owned(),
+        tok_bytes.clone(),
+    );
+
+    // Non-commercial opt-in model: zipformer-30m-rnnt-streaming-6000h (4 files)
+    served_files.insert(
+        "/zipformer-30m-rnnt-streaming-6000h/encoder.onnx".to_owned(),
+        b"zipformer-enc".to_vec(),
+    );
+    served_files.insert(
+        "/zipformer-30m-rnnt-streaming-6000h/decoder.onnx".to_owned(),
+        b"zipformer-dec".to_vec(),
+    );
+    served_files.insert(
+        "/zipformer-30m-rnnt-streaming-6000h/joiner.onnx".to_owned(),
+        b"zipformer-join".to_vec(),
+    );
+    served_files.insert(
+        "/zipformer-30m-rnnt-streaming-6000h/tokens.txt".to_owned(),
+        b"zipformer-tok".to_vec(),
+    );
+
+    // Slow file for cooperative cancel_model_download test: silero-vad
+    served_files.insert(
+        "/silero-vad/silero_vad.onnx".to_owned(),
+        vec![0xAB_u8; 4096],
+    );
+
+    let (base_url, http_handle) =
+        spawn_mock_model_http_server(Arc::new(served_files), Some("/silero-vad/".to_owned()))
+            .await
+            .expect("mock model http server");
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let audio_backend = Arc::new(MockAudioBackend::new(
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        48_000,
+    ));
+    let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(FakeSttFactory {
+        saw_audio: Arc::new(AtomicBool::new(false)),
+    });
+    let sink = Arc::new(RecordingEventSink::default());
+
+    let manager = Arc::new(
+        SessionManager::initialize(
+            paths.clone(),
+            Arc::clone(&secrets),
+            audio_backend,
+            stt_factory,
+            sink.clone(),
+        )
+        .await
+        .expect("init manager"),
+    );
+    manager
+        .set_model_download_base_url_for_test(Some(base_url))
+        .expect("set model base url");
+
+    // 1. Non-commercial model MUST be blocked before license acceptance (touching neither disk nor network).
+    let blocked = manager
+        .download_model("zipformer-30m-rnnt-streaming-6000h")
+        .await
+        .unwrap_err();
+    assert!(matches!(blocked, AppError::Stt(_)));
+    assert!(!paths
+        .models_dir
+        .join("zipformer-30m-rnnt-streaming-6000h")
+        .exists());
+
+    // 2. MIT multi-file download emits multi-file ModelDownloadProgressEvent and verifies SHA-256.
+    let downloaded = manager
+        .download_model("moonshine-streaming-tiny-vi")
+        .await
+        .expect("download MIT model");
+    assert!(downloaded.installed);
+    assert!(downloaded.verified_sha256);
+    assert!(downloaded.missing_files.is_empty());
+    assert_eq!(
+        downloaded.installed_bytes,
+        (enc_bytes.len() + dec_bytes.len() + tok_bytes.len()) as u64
+    );
+    assert_eq!(
+        downloaded
+            .file_hashes
+            .get("encoder_model.onnx")
+            .map(String::as_str),
+        Some(compute_sha256_hex(&enc_bytes).as_str())
+    );
+    assert_eq!(
+        downloaded
+            .file_hashes
+            .get("decoder_model_merged.onnx")
+            .map(String::as_str),
+        Some(compute_sha256_hex(&dec_bytes).as_str())
+    );
+    assert_eq!(
+        downloaded.file_hashes.get("tokens.txt").map(String::as_str),
+        Some(compute_sha256_hex(&tok_bytes).as_str())
+    );
+
+    let progress_events: Vec<_> = sink
+        .snapshot()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            SessionRuntimeEvent::ModelDownloadProgress(p)
+                if p.model_id == "moonshine-streaming-tiny-vi" =>
+            {
+                Some(p)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        progress_events
+            .iter()
+            .any(|p| p.file_index == 1 && p.file_count == 3),
+        "expected file 1/3 progress event"
+    );
+    assert!(
+        progress_events
+            .iter()
+            .any(|p| p.file_index == 3 && p.file_count == 3 && p.completed),
+        "expected final 3/3 completed progress event"
+    );
+    assert!(progress_events
+        .iter()
+        .any(|p| p.overall_downloaded_bytes == downloaded.installed_bytes));
+
+    // 3. Explicit verify_model returns verified SHA-256 digests and installed_bytes.
+    let verified = manager
+        .verify_model("moonshine-streaming-tiny-vi")
+        .await
+        .expect("verify model");
+    assert!(verified.installed);
+    assert!(verified.verified_sha256);
+    assert_eq!(verified.file_hashes, downloaded.file_hashes);
+
+    // 4. delete_model removes directory safely and reports installed: false.
+    let after_delete = manager
+        .delete_model("moonshine-streaming-tiny-vi")
+        .await
+        .expect("delete model");
+    assert!(!after_delete.installed);
+    assert_eq!(after_delete.installed_bytes, 0);
+    assert!(!after_delete.verified_sha256);
+    assert_eq!(after_delete.missing_files.len(), 3);
+    assert!(!paths
+        .models_dir
+        .join("moonshine-streaming-tiny-vi")
+        .exists());
+
+    // 5. Cooperative cancel_model_download aborts in-flight slow download cleanly without leaving .download.tmp.
+    let mgr_for_cancel = Arc::clone(&manager);
+    let cancel_task =
+        tokio::spawn(async move { mgr_for_cancel.download_model("silero-vad").await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(manager.cancel_model_download("silero-vad"));
+    let cancel_res = cancel_task.await.expect("join cancel task");
+    assert!(cancel_res.is_err());
+    assert!(!paths
+        .models_dir
+        .join("silero-vad")
+        .join("silero_vad.onnx.download.tmp")
+        .exists());
+
+    // 6. Accept non-commercial license -> opt-in Zipformer download succeeds.
+    let mut updated_settings = manager.get_settings();
+    updated_settings.non_commercial_license_accepted = true;
+    manager
+        .save_settings(SaveAppSettingsInput {
+            settings: updated_settings,
+            fast_llm_api_key: None,
+            strong_llm_api_key: None,
+            cloud_stt_api_key: None,
+        })
+        .await
+        .expect("accept non-commercial license");
+
+    let zipformer = manager
+        .download_model("zipformer-30m-rnnt-streaming-6000h")
+        .await
+        .expect("download opt-in zipformer after license acceptance");
+    assert!(zipformer.installed);
+    assert!(zipformer.verified_sha256);
+    assert_eq!(zipformer.file_hashes.len(), 4);
+
+    http_handle.abort();
 }

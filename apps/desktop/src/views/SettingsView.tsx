@@ -11,7 +11,12 @@ import type {
 } from "../bindings";
 import { useSessionStore } from "../stores/sessionStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { formatBytes, mcpServerStateLabel, toolPolicyLabel } from "../utils/format";
+import {
+  formatBytes,
+  mcpServerStateLabel,
+  shortSha256,
+  toolPolicyLabel,
+} from "../utils/format";
 
 function parseArgsText(raw: string): string[] {
   return raw
@@ -51,6 +56,8 @@ export function SettingsView() {
   const downloadProgress = useSettingsStore((s) => s.downloadProgress);
   const activeModelTab = useSettingsStore((s) => s.activeModelTab);
   const downloadingModelId = useSettingsStore((s) => s.downloadingModelId);
+  const verifyingModelId = useSettingsStore((s) => s.verifyingModelId);
+  const deletingModelId = useSettingsStore((s) => s.deletingModelId);
   const saving = useSettingsStore((s) => s.saving);
   const error = useSettingsStore((s) => s.error);
 
@@ -58,6 +65,9 @@ export function SettingsView() {
   const setActiveModelTab = useSettingsStore((s) => s.setActiveModelTab);
   const acceptNonCommercialLicense = useSettingsStore((s) => s.acceptNonCommercialLicense);
   const downloadModel = useSettingsStore((s) => s.downloadModel);
+  const verifyModel = useSettingsStore((s) => s.verifyModel);
+  const deleteModel = useSettingsStore((s) => s.deleteModel);
+  const cancelModelDownload = useSettingsStore((s) => s.cancelModelDownload);
   const upsertWebhook = useSettingsStore((s) => s.upsertWebhook);
   const deleteWebhook = useSettingsStore((s) => s.deleteWebhook);
   const upsertMcpServer = useSettingsStore((s) => s.upsertMcpServer);
@@ -508,6 +518,28 @@ export function SettingsView() {
             </div>
           </div>
 
+          <label className="field">
+            <span>Cloud STT Endpoint Override (tùy chọn, dùng wss:// hoặc ws://localhost)</span>
+            <input
+              type="text"
+              aria-label="Cloud STT Endpoint Override"
+              value={draft.cloud_stt_endpoint_override ?? ""}
+              onChange={(ev) =>
+                setDraft({
+                  ...draft,
+                  cloud_stt_endpoint_override: ev.target.value.trim() ? ev.target.value : null,
+                })
+              }
+              placeholder="Để trống để dùng endpoint mặc định của nhà cung cấp (Deepgram / Speechmatics / OpenAI)"
+            />
+          </label>
+
+          <div className="notice-banner">
+            <strong>Tự động dự phòng 5s (Auto-Fallback):</strong> Khi Cloud WebSocket STT mất kết
+            nối liên tục quá 5 giây, hệ thống tự đệm âm thanh và chuyển sang Local STT liền mạch mà
+            không gián đoạn ghi âm hay trùng mã phân đoạn transcript.
+          </div>
+
           <div className="grid-two-wide">
             <div className="subcard">
               <div className="section-header">
@@ -726,53 +758,150 @@ export function SettingsView() {
         <div className="model-grid">
           {filteredModels.map((model) => {
             const progress = downloadProgress[model.id];
-            const pct =
-              progress && progress.total_bytes
+            const isDownloading = downloadingModelId === model.id;
+            const isVerifying = verifyingModelId === model.id;
+            const isDeleting = deletingModelId === model.id;
+            const showProgress = isDownloading || Boolean(progress && !progress.completed && !progress.error);
+            const overallPct =
+              progress && progress.overall_total_bytes && progress.overall_total_bytes > 0
                 ? Math.min(
                     100,
-                    Math.round((progress.downloaded_bytes / progress.total_bytes) * 100),
+                    Math.round(
+                      (progress.overall_downloaded_bytes / progress.overall_total_bytes) * 100,
+                    ),
                   )
-                : null;
+                : progress && progress.total_bytes && progress.total_bytes > 0
+                  ? Math.min(
+                      100,
+                      Math.round((progress.downloaded_bytes / progress.total_bytes) * 100),
+                    )
+                  : null;
             const downloadBlocked =
               model.is_non_commercial && !(settings?.non_commercial_license_accepted ?? false);
+            const hashEntries = Object.entries(model.file_hashes ?? {}).filter(
+              (entry): entry is [string, string] => typeof entry[1] === "string",
+            );
 
             return (
               <article key={model.id} className="subcard model-card">
                 <div className="section-header">
                   <strong>{model.display_name}</strong>
                   <span className={`pill ${model.installed ? "pill-ok" : "pill-warn"}`}>
-                    {model.installed ? "Sẵn sàng" : "Chưa cài đặt"}
+                    {model.installed
+                      ? model.verified_sha256
+                        ? "Đã xác thực SHA-256"
+                        : "Sẵn sàng"
+                      : "Chưa cài đặt"}
                   </span>
                 </div>
                 <p className="muted-text">{model.description}</p>
                 <div className="meta-line">
                   <span className="pill">{model.license}</span>
-                  <span className="tabular">{formatBytes(model.approx_size_bytes)}</span>
+                  <span className="tabular">
+                    {model.installed && model.installed_bytes > 0
+                      ? `Trên đĩa: ${formatBytes(model.installed_bytes)}`
+                      : `Ước tính: ${formatBytes(model.approx_size_bytes)}`}
+                  </span>
                   <span>{model.source_repo}</span>
                 </div>
-                {progress && !progress.completed && (
-                  <div className="meter-track">
-                    <div className="meter-fill meter-you" style={{ width: `${pct ?? 40}%` }} />
+
+                {!model.installed && model.missing_files.length > 0 && (
+                  <p className="missing-files-note">
+                    Thiếu tệp ({model.missing_files.length}): {model.missing_files.join(", ")}
+                  </p>
+                )}
+
+                {showProgress && (
+                  <div className="model-progress" aria-label={`Tiến độ tải ${model.id}`}>
+                    <div className="meta-line">
+                      <span>
+                        {progress && progress.file_count > 0
+                          ? `Tệp ${progress.file_index}/${progress.file_count}: ${progress.file_name}`
+                          : "Đang chuẩn bị tải..."}
+                      </span>
+                      {progress && (
+                        <span className="tabular">
+                          {formatBytes(progress.overall_downloaded_bytes)}
+                          {progress.overall_total_bytes
+                            ? ` / ${formatBytes(progress.overall_total_bytes)}`
+                            : ""}
+                        </span>
+                      )}
+                    </div>
+                    <div className="meter-track">
+                      <div
+                        className="meter-fill meter-you"
+                        style={{ width: `${overallPct ?? 35}%` }}
+                      />
+                    </div>
                   </div>
                 )}
+
                 {progress?.error && <p className="error-note">{progress.error}</p>}
+
+                {hashEntries.length > 0 && (
+                  <details className="hash-details">
+                    <summary>
+                      SHA-256 ({hashEntries.length} tệp
+                      {model.verified_sha256 ? " - Hợp lệ" : ""})
+                    </summary>
+                    <ul className="hash-list">
+                      {hashEntries.map(([file, digest]) => (
+                        <li key={file} className="hash-row">
+                          <span>{file}</span>
+                          <code title={digest}>{shortSha256(digest)}</code>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+
                 <div className="form-actions">
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={
-                      downloadBlocked || downloadingModelId === model.id || model.installed
-                    }
-                    onClick={() => void downloadModel(model.id)}
-                  >
-                    {model.installed
-                      ? "Đã xác thực"
-                      : downloadingModelId === model.id
-                        ? "Đang tải..."
-                        : downloadBlocked
-                          ? "Cần xác nhận giấy phép"
-                          : "Tải & xác thực SHA256"}
-                  </button>
+                  {isDownloading ? (
+                    <>
+                      <button type="button" className="btn btn-secondary btn-sm" disabled>
+                        Đang tải...
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        aria-label={`Hủy tải ${model.id}`}
+                        onClick={() => void cancelModelDownload(model.id)}
+                      >
+                        Hủy tải
+                      </button>
+                    </>
+                  ) : !model.installed ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={downloadBlocked || isDeleting}
+                      onClick={() => void downloadModel(model.id)}
+                    >
+                      {downloadBlocked ? "Cần xác nhận giấy phép" : "Tải & xác thực SHA256"}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        aria-label={`Xác thực SHA-256 ${model.id}`}
+                        disabled={isVerifying || isDeleting}
+                        onClick={() => void verifyModel(model.id)}
+                      >
+                        {isVerifying ? "Đang xác thực..." : "Xác thực SHA-256"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        aria-label={`Xóa mô hình ${model.id}`}
+                        disabled={isDeleting || isVerifying}
+                        onClick={() => void deleteModel(model.id)}
+                      >
+                        {isDeleting ? "Đang xóa..." : "Xóa mô hình"}
+                      </button>
+                    </>
+                  )}
                 </div>
               </article>
             );
