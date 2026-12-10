@@ -1,0 +1,37 @@
+[package]
+name = "mcp-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Official rmcp client pool (stdio + Streamable HTTP) with default-deny MCP tool safety policy"
+
+[dependencies]
+async-trait = "0.1"
+core-types = { path = "../core-types" }
+rmcp = { version = "3.13.0", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["process", "rt", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+# Minimal line-delimited JSON-RPC MCP server used only by the integration tests
+# to exercise the real `TokioChildProcess` transport offline.
+[[bin]]
+name = "mcp-host-mock-server"
+path = "src/bin/mcp-host-mock-server.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true
