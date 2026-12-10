@@ -2501,6 +2501,7 @@ version = "0.1.0"
 dependencies = [
  "core-types",
  "futures-util",
+ "mcp-host",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

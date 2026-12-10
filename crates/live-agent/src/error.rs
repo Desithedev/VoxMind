@@ -1,5 +1,5 @@
-//! Error types and API key redaction helpers for [`crate::HybridLlmClient`] and
-//! [`crate::PostCallSummarizer`].
+//! Error types and API key redaction helpers for [`crate::HybridLlmClient`],
+//! [`crate::LiveOrchestrator`], and [`crate::PostCallSummarizer`].
 
 use thiserror::Error;
 
@@ -72,6 +72,20 @@ pub enum AgentError {
     /// Post-call summarization failed due to invalid inputs or missing summary content.
     #[error("summarization failed: {0}")]
     Summarization(String),
+
+    /// Underlying MCP server or tool execution failed (Bearer tokens redacted).
+    #[error("MCP invocation failed: {0}")]
+    Mcp(String),
+
+    /// Requested MCP tool proposal ID was not found or has already been resolved.
+    #[error("unknown MCP proposal `{0}`")]
+    ProposalNotFound(String),
+}
+
+impl From<mcp_host::McpError> for AgentError {
+    fn from(err: mcp_host::McpError) -> Self {
+        Self::Mcp(err.to_string())
+    }
 }
 
 #[cfg(test)]

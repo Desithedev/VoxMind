@@ -81,8 +81,10 @@ pub enum ChatRole {
     System,
     /// User or pipeline input message.
     User,
-    /// Prior assistant output message.
+    /// Prior assistant output message (plain text and/or tool calls).
     Assistant,
+    /// Output returned by an invoked tool in a multi-turn tool-calling loop.
+    Tool,
 }
 
 impl ChatRole {
@@ -93,7 +95,55 @@ impl ChatRole {
             Self::System => "system",
             Self::User => "user",
             Self::Assistant => "assistant",
+            Self::Tool => "tool",
         }
+    }
+}
+
+/// Schema definition of a callable tool passed to [`HybridLlmClient::complete_with_tools`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Tool name exposed to the model (must be non-empty).
+    pub name: String,
+    /// Concise human-readable description explaining when to call this tool.
+    pub description: String,
+    /// JSON Schema object describing the tool's input parameters.
+    pub input_schema: serde_json::Value,
+}
+
+/// Single tool invocation requested by an LLM during a tool-enabled completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRequest {
+    /// Provider-assigned identifier used to pair tool results back to this call.
+    pub id: String,
+    /// Name of the requested tool matching a [`ToolDefinition::name`].
+    pub name: String,
+    /// Parsed JSON arguments payload for the tool invocation.
+    pub arguments: serde_json::Value,
+}
+
+/// Response returned by [`HybridLlmClient::complete_with_tools`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LlmToolResponse {
+    /// Assistant text content, if any was emitted.
+    pub content: Option<String>,
+    /// Tool calls requested by the model (empty when the model returned a final answer).
+    pub tool_calls: Vec<ToolCallRequest>,
+    /// Provider stop or finish reason if reported (e.g. `"stop"`, `"tool_calls"`, `"tool_use"`).
+    pub stop_reason: Option<String>,
+}
+
+impl LlmToolResponse {
+    /// Returns `true` when the model requested at least one tool invocation.
+    #[must_use]
+    pub fn has_tool_calls(&self) -> bool {
+        !self.tool_calls.is_empty()
+    }
+
+    /// Returns the assistant text content, or an empty slice if none was present.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        self.content.as_deref().unwrap_or("")
     }
 }
 
@@ -104,6 +154,12 @@ pub struct ChatMessage {
     pub role: ChatRole,
     /// Plain-text content of the message.
     pub content: String,
+    /// Provider tool call identifier when [`Self::role`] is [`ChatRole::Tool`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Tool calls emitted by the assistant when [`Self::role`] is [`ChatRole::Assistant`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallRequest>,
 }
 
 impl ChatMessage {
@@ -113,6 +169,8 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
         }
     }
 
@@ -122,15 +180,44 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
         }
     }
 
-    /// Constructs a [`ChatRole::Assistant`] message.
+    /// Constructs a [`ChatRole::Assistant`] text message.
     #[must_use]
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// Constructs a [`ChatRole::Assistant`] message that carries tool call requests.
+    #[must_use]
+    pub fn assistant_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCallRequest>,
+    ) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls,
+        }
+    }
+
+    /// Constructs a [`ChatRole::Tool`] result message paired with `tool_call_id`.
+    #[must_use]
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            content: content.into(),
+            tool_call_id: Some(tool_call_id.into()),
+            tool_calls: Vec::new(),
         }
     }
 }
@@ -465,6 +552,31 @@ impl HybridLlmClient {
             .await
     }
 
+    /// Executes a non-streaming completion with optional function/tool definitions, returning
+    /// assistant text and/or parsed tool calls for both [`LlmProviderKind::OpenAiCompatible`]
+    /// (`tools` / `tool_calls`) and [`LlmProviderKind::AnthropicNative`] (`tools` / `tool_use`).
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`AgentError::InvalidUrl`] if `profile.base_url` is invalid or embeds credentials
+    /// - [`AgentError::InvalidConfig`] if profile, request, or tool definitions are invalid
+    /// - [`AgentError::Timeout`] if the request exceeds [`LlmClientConfig::request_timeout`]
+    /// - [`AgentError::Http`] or [`AgentError::HttpStatus`] (with `api_key` redacted) on network or HTTP errors
+    /// - [`AgentError::InvalidJson`] if the provider response envelope or tool arguments are malformed
+    pub async fn complete_with_tools(
+        &self,
+        profile: &LlmProfile,
+        api_key: &str,
+        request: &LlmCompletionRequest,
+        tools: &[ToolDefinition],
+    ) -> Result<LlmToolResponse, AgentError> {
+        let envelope = self
+            .send_json_request(profile, api_key, request, false, tools)
+            .await?;
+        extract_tool_response(profile.provider, &envelope, api_key)
+    }
+
     /// Starts an SSE streaming chat completion and returns a bounded receiver yielding delta text chunks.
     ///
     /// Handles TCP reads split across SSE line boundaries or multi-byte UTF-8 sequences cleanly.
@@ -482,7 +594,7 @@ impl HybridLlmClient {
         api_key: &str,
         request: &LlmCompletionRequest,
     ) -> Result<mpsc::Receiver<Result<String, AgentError>>, AgentError> {
-        let (url, headers, payload) = prepare_request(profile, api_key, request, true, false)?;
+        let (url, headers, payload) = prepare_request(profile, api_key, request, true, false, &[])?;
 
         let send_fut = self.http.post(url).headers(headers).json(&payload).send();
         let response = tokio::time::timeout(self.config.stream_idle_timeout, send_fut)
@@ -518,7 +630,22 @@ impl HybridLlmClient {
         request: &LlmCompletionRequest,
         json_mode: bool,
     ) -> Result<String, AgentError> {
-        let (url, headers, payload) = prepare_request(profile, api_key, request, false, json_mode)?;
+        let envelope = self
+            .send_json_request(profile, api_key, request, json_mode, &[])
+            .await?;
+        extract_completion_text(profile.provider, &envelope, api_key)
+    }
+
+    async fn send_json_request(
+        &self,
+        profile: &LlmProfile,
+        api_key: &str,
+        request: &LlmCompletionRequest,
+        json_mode: bool,
+        tools: &[ToolDefinition],
+    ) -> Result<serde_json::Value, AgentError> {
+        let (url, headers, payload) =
+            prepare_request(profile, api_key, request, false, json_mode, tools)?;
 
         let send_fut = self
             .http
@@ -547,14 +674,12 @@ impl HybridLlmClient {
             .map_err(|_| AgentError::Timeout(duration_secs_ceil(self.config.request_timeout)))?
             .map_err(|err| map_reqwest_err(&err, api_key, self.config.request_timeout))?;
 
-        let envelope: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+        serde_json::from_slice(&bytes).map_err(|err| {
             AgentError::InvalidJson(redact_secret(
                 &format!("failed to decode LLM JSON response: {err}"),
                 api_key,
             ))
-        })?;
-
-        extract_completion_text(profile.provider, &envelope, api_key)
+        })
     }
 }
 
@@ -564,6 +689,7 @@ fn prepare_request(
     request: &LlmCompletionRequest,
     stream: bool,
     json_mode: bool,
+    tools: &[ToolDefinition],
 ) -> Result<(Url, HeaderMap, serde_json::Value), AgentError> {
     if profile.model.trim().is_empty() {
         return Err(AgentError::InvalidConfig(
@@ -574,6 +700,13 @@ fn prepare_request(
         return Err(AgentError::InvalidConfig(
             "completion request must contain at least one message".to_owned(),
         ));
+    }
+    for tool in tools {
+        if tool.name.trim().is_empty() {
+            return Err(AgentError::InvalidConfig(
+                "tool definition name must not be empty".to_owned(),
+            ));
+        }
     }
 
     let temperature = request.temperature.unwrap_or(profile.temperature);
@@ -592,7 +725,15 @@ fn prepare_request(
 
     let url = resolve_endpoint_url(&profile.base_url, profile.provider)?;
     let headers = build_headers(profile.provider, api_key)?;
-    let payload = build_payload(profile, request, temperature, max_tokens, stream, json_mode)?;
+    let payload = build_payload(
+        profile,
+        request,
+        temperature,
+        max_tokens,
+        stream,
+        json_mode,
+        tools,
+    )?;
 
     Ok((url, headers, payload))
 }
@@ -672,17 +813,56 @@ fn build_payload(
     max_tokens: u32,
     stream: bool,
     json_mode: bool,
+    tools: &[ToolDefinition],
 ) -> Result<serde_json::Value, AgentError> {
     match profile.provider {
         LlmProviderKind::OpenAiCompatible => {
             let messages: Vec<serde_json::Value> = request
                 .messages
                 .iter()
-                .map(|m| {
-                    serde_json::json!({
+                .map(|m| match m.role {
+                    ChatRole::System | ChatRole::User => serde_json::json!({
                         "role": m.role.as_str(),
                         "content": m.content,
-                    })
+                    }),
+                    ChatRole::Assistant => {
+                        if m.tool_calls.is_empty() {
+                            serde_json::json!({
+                                "role": "assistant",
+                                "content": m.content,
+                            })
+                        } else {
+                            let wire_calls: Vec<serde_json::Value> = m
+                                .tool_calls
+                                .iter()
+                                .map(|tc| {
+                                    serde_json::json!({
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.name,
+                                            "arguments": tc.arguments.to_string(),
+                                        }
+                                    })
+                                })
+                                .collect();
+                            let content_val = if m.content.is_empty() {
+                                serde_json::Value::Null
+                            } else {
+                                serde_json::Value::String(m.content.clone())
+                            };
+                            serde_json::json!({
+                                "role": "assistant",
+                                "content": content_val,
+                                "tool_calls": wire_calls,
+                            })
+                        }
+                    }
+                    ChatRole::Tool => serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": m.tool_call_id.as_deref().unwrap_or_default(),
+                        "content": m.content,
+                    }),
                 })
                 .collect();
 
@@ -693,6 +873,24 @@ fn build_payload(
                 "max_tokens": max_tokens,
                 "stream": stream,
             });
+
+            if !tools.is_empty() {
+                let wire_tools: Vec<serde_json::Value> = tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": normalize_tool_schema(&t.input_schema),
+                            }
+                        })
+                    })
+                    .collect();
+                body["tools"] = serde_json::Value::Array(wire_tools);
+                body["tool_choice"] = serde_json::Value::String("auto".to_owned());
+            }
 
             if let Some(schema) = &request.json_schema {
                 let schema_name = request
@@ -718,7 +916,19 @@ fn build_payload(
         }
         LlmProviderKind::AnthropicNative => {
             let mut system_parts = Vec::new();
-            let mut chat_messages = Vec::new();
+            let mut chat_messages: Vec<serde_json::Value> = Vec::new();
+            let mut pending_tool_results: Vec<serde_json::Value> = Vec::new();
+
+            let flush_tool_results =
+                |pending: &mut Vec<serde_json::Value>, out: &mut Vec<serde_json::Value>| {
+                    if !pending.is_empty() {
+                        let blocks = std::mem::take(pending);
+                        out.push(serde_json::json!({
+                            "role": "user",
+                            "content": blocks,
+                        }));
+                    }
+                };
 
             for msg in &request.messages {
                 match msg.role {
@@ -727,14 +937,52 @@ fn build_payload(
                             system_parts.push(msg.content.trim().to_owned());
                         }
                     }
-                    ChatRole::User | ChatRole::Assistant => {
-                        chat_messages.push(serde_json::json!({
-                            "role": msg.role.as_str(),
+                    ChatRole::Tool => {
+                        pending_tool_results.push(serde_json::json!({
+                            "type": "tool_result",
+                            "tool_use_id": msg.tool_call_id.as_deref().unwrap_or_default(),
                             "content": msg.content,
                         }));
                     }
+                    ChatRole::User => {
+                        flush_tool_results(&mut pending_tool_results, &mut chat_messages);
+                        chat_messages.push(serde_json::json!({
+                            "role": "user",
+                            "content": msg.content,
+                        }));
+                    }
+                    ChatRole::Assistant => {
+                        flush_tool_results(&mut pending_tool_results, &mut chat_messages);
+                        if msg.tool_calls.is_empty() {
+                            chat_messages.push(serde_json::json!({
+                                "role": "assistant",
+                                "content": msg.content,
+                            }));
+                        } else {
+                            let mut blocks = Vec::with_capacity(msg.tool_calls.len() + 1);
+                            if !msg.content.trim().is_empty() {
+                                blocks.push(serde_json::json!({
+                                    "type": "text",
+                                    "text": msg.content,
+                                }));
+                            }
+                            for tc in &msg.tool_calls {
+                                blocks.push(serde_json::json!({
+                                    "type": "tool_use",
+                                    "id": tc.id,
+                                    "name": tc.name,
+                                    "input": tc.arguments,
+                                }));
+                            }
+                            chat_messages.push(serde_json::json!({
+                                "role": "assistant",
+                                "content": blocks,
+                            }));
+                        }
+                    }
                 }
             }
+            flush_tool_results(&mut pending_tool_results, &mut chat_messages);
 
             if chat_messages.is_empty() {
                 return Err(AgentError::InvalidConfig(
@@ -763,12 +1011,229 @@ fn build_payload(
                 "messages": chat_messages,
             });
 
+            if !tools.is_empty() {
+                let wire_tools: Vec<serde_json::Value> = tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "input_schema": normalize_tool_schema(&t.input_schema),
+                        })
+                    })
+                    .collect();
+                body["tools"] = serde_json::Value::Array(wire_tools);
+            }
+
             if !system_parts.is_empty() {
                 body["system"] = serde_json::Value::String(system_parts.join("\n\n"));
             }
 
             Ok(body)
         }
+    }
+}
+
+fn normalize_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(map) if !map.is_empty() => schema.clone(),
+        _ => serde_json::json!({
+            "type": "object",
+            "properties": {}
+        }),
+    }
+}
+
+fn extract_tool_response(
+    provider: LlmProviderKind,
+    envelope: &serde_json::Value,
+    api_key: &str,
+) -> Result<LlmToolResponse, AgentError> {
+    if let Some(err_obj) = envelope.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| err_obj.to_string());
+        return Err(AgentError::InvalidJson(redact_secret(
+            &format!("provider returned error payload: {msg}"),
+            api_key,
+        )));
+    }
+
+    match provider {
+        LlmProviderKind::OpenAiCompatible => {
+            let choice = envelope
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| {
+                    AgentError::InvalidJson("missing choices[0] in OpenAI response".to_owned())
+                })?;
+            let message = choice.get("message").ok_or_else(|| {
+                AgentError::InvalidJson("missing choices[0].message in OpenAI response".to_owned())
+            })?;
+            let stop_reason = choice
+                .get("finish_reason")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+
+            let content = extract_openai_message_text(&message["content"]);
+
+            let mut tool_calls = Vec::new();
+            if let Some(raw_calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+                for (idx, item) in raw_calls.iter().enumerate() {
+                    let id = item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("call_{idx}"));
+                    let func = item.get("function").unwrap_or(item);
+                    let name = func
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            AgentError::InvalidJson(
+                                "OpenAI tool_call missing function.name".to_owned(),
+                            )
+                        })?
+                        .to_owned();
+                    let arguments = parse_tool_arguments(func.get("arguments"), api_key)?;
+                    tool_calls.push(ToolCallRequest {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
+
+            if content.is_none() && tool_calls.is_empty() {
+                return Err(AgentError::InvalidJson(
+                    "OpenAI tool response contained neither content nor tool_calls".to_owned(),
+                ));
+            }
+
+            Ok(LlmToolResponse {
+                content,
+                tool_calls,
+                stop_reason,
+            })
+        }
+        LlmProviderKind::AnthropicNative => {
+            let Some(blocks) = envelope.get("content").and_then(|c| c.as_array()) else {
+                return Err(AgentError::InvalidJson(
+                    "missing content array in Anthropic response".to_owned(),
+                ));
+            };
+            let stop_reason = envelope
+                .get("stop_reason")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+            for (idx, block) in blocks.iter().enumerate() {
+                match block.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                            if !text.is_empty() {
+                                text_parts.push(text);
+                            }
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = block
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("toolu_{idx}"));
+                        let name = block
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                AgentError::InvalidJson(
+                                    "Anthropic tool_use block missing name".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        let arguments = parse_tool_arguments(block.get("input"), api_key)?;
+                        tool_calls.push(ToolCallRequest {
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            let content = if text_parts.is_empty() {
+                None
+            } else {
+                Some(text_parts.join(""))
+            };
+
+            if content.is_none() && tool_calls.is_empty() {
+                return Err(AgentError::InvalidJson(
+                    "Anthropic response contained neither text nor tool_use blocks".to_owned(),
+                ));
+            }
+
+            Ok(LlmToolResponse {
+                content,
+                tool_calls,
+                stop_reason,
+            })
+        }
+    }
+}
+
+fn extract_openai_message_text(content: &serde_json::Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        if !text.is_empty() {
+            return Some(text.to_owned());
+        }
+        return None;
+    }
+    if let Some(parts) = content.as_array() {
+        let mut combined = String::new();
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                combined.push_str(text);
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+fn parse_tool_arguments(
+    raw: Option<&serde_json::Value>,
+    api_key: &str,
+) -> Result<serde_json::Value, AgentError> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(serde_json::json!({})),
+        Some(serde_json::Value::Object(_)) => {
+            Ok(raw.cloned().unwrap_or_else(|| serde_json::json!({})))
+        }
+        Some(serde_json::Value::String(s)) => {
+            if s.trim().is_empty() {
+                Ok(serde_json::json!({}))
+            } else {
+                parse_json_with_fence_strip(s, api_key)
+            }
+        }
+        Some(_) => Err(AgentError::InvalidJson(
+            "tool call arguments must be a JSON object or JSON string".to_owned(),
+        )),
     }
 }
 
