@@ -7,8 +7,8 @@ description: Quy tắc gốc của dự án CALL — tham chiếu 2 sổ tri th�
 Đọc trước khi sửa bất kỳ file nào trong dự án:
 
 1. **Bộ luật quy trình Vibe Coding:** [.agents/rules/vibe-coding-workflow.md](.agents/rules/vibe-coding-workflow.md) (tự động nạp `always_on`).
-2. **Sổ 1 — Sổ Quyết Định (Bất biến):** [docs/DECISIONS.md](docs/DECISIONS.md) (`<= 500` dòng/file BE, zero `unwrap`/`expect`/`panic`/`unsafe`, zero secret plaintext, zero drift `bindings.ts`, không sửa thẳng trên `master`).
-3. **Sổ 2 — Sổ Làm Việc & Sơ Đồ Module:** [docs/WORKLOG.md](docs/WORKLOG.md) (cập nhật ngay sau mỗi milestone/refactor).
+2. **Sổ 1 — Sổ Quyết Định (Bất biến):** [docs/DECISIONS.md](docs/DECISIONS.md) (`<= 500` dòng/file BE, zero `unwrap`/`expect`/`panic`/`unsafe`, zero secret plaintext, zero drift `bindings.ts`, không sửa thẳng trên `main`/`master`).
+3. **Sổ 2 — Sổ Làm Việc & Sơ Đồ Module:** [docs/WORKLOG.md](docs/WORKLOG.md) (cập nhật ngay sau mỗi milestone/refactor; xem thêm [docs/CODEX_HANDOFF.md](docs/CODEX_HANDOFF.md) khi chuyển phiên sang Codex).
 4. **Hướng dẫn theo vùng (chỉ sửa đúng vùng được giao):**
    - Pure Rust Core: [crates/AGENTS.md](crates/AGENTS.md)
    - Desktop Backend (Tauri): [apps/desktop/src-tauri/AGENTS.md](apps/desktop/src-tauri/AGENTS.md)

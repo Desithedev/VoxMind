@@ -1,8 +1,8 @@
 # Sổ 2: Sổ Làm Việc & Bản Đồ Kiến Trúc (Worklog & Module Map)
 
 **Cập nhật lần cuối:** 2026-12-10
-**Nhánh hiện tại:** `refactor/be-modular-oop` (tách từ `master` tại `aad8ce6`)
-**Trạng thái tổng thể:** Phases 1–4 + Final Security/Logic/Benchmark Audit đã hoàn tất trên `master` (`aad8ce6`). Đang thực hiện tái cấu trúc BE theo Phương án 1 (Hexagonal Ports & Adapters + Trait-based OOP + khóa cứng `<= 500` dòng/file + `scripts/quality-gates.ps1`).
+**Nhánh hiện tại:** `main` (đã merge toàn bộ `refactor/be-modular-oop` từ gốc `aad8ce6`)
+**Trạng thái tổng thể:** Phases 1–4 + Final Security/Logic/Benchmark Audit + Tái cấu trúc BE Hexagonal/OOP (`<= 500` dòng/file, 10/10 Quality Gates, Adversarial Review + Hardening) + Bộ rule `.agents/rules/vibe-coding-workflow.md` + `docs/CODEX_HANDOFF.md` đã hoàn tất trên `main`.
 
 ---
 
@@ -42,3 +42,4 @@
 - [x] Tách `apps/desktop/src-tauri` (`dto/{mod,settings,webhook,meeting,session,model,mcp}`, `commands/{mod,session,intelligence,mcp,meetings,webhooks,settings,models}`, `session/{mod,audio_preview,start,lifecycle,pipeline,scoping,intelligence,mcp,mcp_runtime,meetings,webhooks,settings,models}`) xuống `<= 500` dòng/file (`c28e2ec`)
 - [x] Chạy toàn bộ `scripts/quality-gates.ps1` (10/10 gates xanh: `127/127` file BE `<= 500` dòng, `0` ký tự `U+00B7`, `0` panic/unsafe/unwrap/expect trong `122` file non-test, `fmt`, `clippy -D warnings`, `rustdoc -D warnings`, 113 Rust tests debug & `--release` + 1 pre-existing ignored WASAPI hardware smoke, 0 copyleft runtime deps, FE `tsc` + 9/9 Vitest + `vite build`, 0 drift `bindings.ts`)
 - [x] Chạy Adversarial Review Agent độc lập trên diff `master..HEAD` và vá dứt điểm 3 High + 2 Medium + 2 Low findings (`Debug` redaction trên 3 write-only DTO, teardown chống kẹt `Finalizing` ở `stop_meeting`/`start_meeting`, thứ tự DB-before-state ở `pause`/`resume`, đồng bộ `switch_language` sang failover watcher, guard `"error": null` ở OpenAI adapter, emit `AskAiTurnState::Failed` khi `list_enabled_tools` lỗi) + kiểm định lại 10/10 quality gates
+- [x] Tạo bộ rule `.agents/rules/vibe-coding-workflow.md`, `AGENTS.md`, tài liệu bàn giao `docs/CODEX_HANDOFF.md` và merge fast-forward sang nhánh `main`
