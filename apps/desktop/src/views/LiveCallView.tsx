@@ -5,6 +5,7 @@ import { useSessionStore } from "../stores/sessionStore";
 import { useTranscriptStore } from "../stores/transcriptStore";
 import {
   formatDurationMs,
+  mcpOriginLabel,
   meterPercent,
   sessionStateLabel,
   speakerLabel,
@@ -37,11 +38,13 @@ export function LiveCallView() {
 
   const segments = useTranscriptStore((s) => s.segments);
 
+  const liveMetrics = useIntelligenceStore((s) => s.metrics);
   const cards = useIntelligenceStore((s) => s.cards);
   const pendingProposals = useIntelligenceStore((s) => s.pendingProposals);
   const invocations = useIntelligenceStore((s) => s.invocations);
   const askAiTurnState = useIntelligenceStore((s) => s.askAiTurnState);
   const askingAi = useIntelligenceStore((s) => s.askingAi);
+  const resolvingProposalId = useIntelligenceStore((s) => s.resolvingProposalId);
   const aiError = useIntelligenceStore((s) => s.error);
   const askAiNow = useIntelligenceStore((s) => s.askAiNow);
   const approveMcpTool = useIntelligenceStore((s) => s.approveMcpTool);
@@ -54,14 +57,24 @@ export function LiveCallView() {
     transcriptEndRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
   }, [segments]);
 
-  const metrics = session?.metrics;
+  const metrics = liveMetrics ?? session?.metrics ?? null;
   const isPaused = session?.state === "paused";
   const isFinalizing = session?.state === "finalizing";
+  const hasTalkDuration =
+    metrics !== null && metrics.you_talk_ms + metrics.them_talk_ms > 0;
   const youTalkRatioPct =
-    metrics?.you_ratio !== null && metrics?.you_ratio !== undefined
+    hasTalkDuration && metrics.you_ratio !== null && Number.isFinite(metrics.you_ratio)
       ? Math.round(metrics.you_ratio * 100)
-      : 50;
-  const themTalkRatioPct = 100 - youTalkRatioPct;
+      : 0;
+  const themTalkRatioPct = hasTalkDuration ? Math.max(0, 100 - youTalkRatioPct) : 0;
+
+  const isAwaitingApproval = askAiTurnState?.state === "awaiting_tool_approval";
+  const awaitingProposalId =
+    askAiTurnState?.state === "awaiting_tool_approval"
+      ? askAiTurnState.pending_proposal_id
+      : null;
+
+  const invocationById = new Map(invocations.map((inv) => [inv.id, inv]));
 
   const handleAskAi = async (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -69,8 +82,8 @@ export function LiveCallView() {
     if (!submitted) {
       return;
     }
-    const card = await askAiNow(submitted);
-    if (card) {
+    const outcome = await askAiNow(submitted);
+    if (outcome) {
       setQuestion("");
     }
   };
@@ -114,6 +127,7 @@ export function LiveCallView() {
           <button
             type="button"
             className="btn btn-secondary btn-sm"
+            aria-pressed={compactMode}
             onClick={() => void setCompactMode(!compactMode)}
           >
             {compactMode ? "Mở rộng" : "Thu gọn nổi"}
@@ -150,39 +164,64 @@ export function LiveCallView() {
         </div>
       </header>
 
-      {!compactMode && metrics && (
-        <section className="card metrics-strip" aria-label="Chỉ số cuộc họp thời gian thực">
-          <div className="metric-box ratio-box">
-            <div className="metric-label">
-              <span>Tỉ lệ nói</span>
-              <span className="tabular">
-                Bạn {youTalkRatioPct}% / Họ {themTalkRatioPct}%
+      {metrics &&
+        (compactMode ? (
+          <section
+            className="card compact-metrics-bar"
+            aria-label="Chỉ số cuộc họp thu gọn"
+          >
+            <span className="tabular">
+              Bạn {youTalkRatioPct}% / Họ {themTalkRatioPct}%
+            </span>
+            <span className="tabular">
+              WPM: {Math.round(metrics.you_wpm)}/{Math.round(metrics.them_wpm)}
+            </span>
+            <span className="tabular">Ngắt lời: {metrics.overlap_count}</span>
+            {metrics.monologue_alert_active && (
+              <span className="pill pill-warn" role="status">
+                Cảnh báo độc thoại ({Math.round(metrics.current_monologue_secs)}s)
               </span>
+            )}
+          </section>
+        ) : (
+          <section className="card metrics-strip" aria-label="Chỉ số cuộc họp thời gian thực">
+            <div className="metric-box ratio-box">
+              <div className="metric-label">
+                <span>Tỉ lệ nói</span>
+                <span className="tabular">
+                  Bạn {youTalkRatioPct}% / Họ {themTalkRatioPct}%
+                </span>
+              </div>
+              <div className="ratio-bar">
+                <div className="ratio-you" style={{ width: `${youTalkRatioPct}%` }} />
+                <div className="ratio-them" style={{ width: `${themTalkRatioPct}%` }} />
+              </div>
             </div>
-            <div className="ratio-bar">
-              <div className="ratio-you" style={{ width: `${youTalkRatioPct}%` }} />
-              <div className="ratio-them" style={{ width: `${themTalkRatioPct}%` }} />
+            <div className="metric-box">
+              <span className="metric-label">Tốc độ nói (WPM)</span>
+              <strong className="tabular">
+                Bạn {Math.round(metrics.you_wpm)} / Họ {Math.round(metrics.them_wpm)}
+              </strong>
             </div>
-          </div>
-          <div className="metric-box">
-            <span className="metric-label">Tốc độ nói (WPM)</span>
-            <strong className="tabular">
-              Bạn {Math.round(metrics.you_wpm)} / Họ {Math.round(metrics.them_wpm)}
-            </strong>
-          </div>
-          <div className="metric-box">
-            <span className="metric-label">Nói chồng / ngắt lời</span>
-            <strong className="tabular">{metrics.overlap_count} lần</strong>
-          </div>
-          <div className="metric-box">
-            <span className="metric-label">Thời lượng nói liên tục</span>
-            <strong className={`tabular ${metrics.monologue_alert_active ? "text-warn" : ""}`}>
-              {Math.round(metrics.current_monologue_secs)}s
-              {metrics.monologue_alert_active ? " (Nên nhường lời)" : ""}
-            </strong>
-          </div>
-        </section>
-      )}
+            <div className="metric-box">
+              <span className="metric-label">Nói chồng / ngắt lời</span>
+              <strong className="tabular">{metrics.overlap_count} lần</strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Thời lượng nói liên tục</span>
+              <div className="meta-line">
+                <strong className={`tabular ${metrics.monologue_alert_active ? "text-warn" : ""}`}>
+                  {Math.round(metrics.current_monologue_secs)}s
+                </strong>
+                {metrics.monologue_alert_active && (
+                  <span className="pill pill-warn" role="status">
+                    Cảnh báo độc thoại
+                  </span>
+                )}
+              </div>
+            </div>
+          </section>
+        ))}
 
       <div className={compactMode ? "compact-stack" : "live-columns"}>
         <section className="card transcript-pane" aria-label="Transcript 2 kênh">
@@ -225,11 +264,14 @@ export function LiveCallView() {
           <div className="section-header">
             <h3>Trợ lý AI &amp; MCP</h3>
             {askAiTurnState && (
-              <span className="pill">
+              <span
+                className={`pill ${isAwaitingApproval ? "pill-warn" : ""}`}
+                role="status"
+              >
                 {askAiTurnState.state === "streaming"
                   ? "Đang suy luận..."
                   : askAiTurnState.state === "awaiting_tool_approval"
-                    ? "Chờ duyệt công cụ"
+                    ? "Chờ duyệt công cụ MCP"
                     : askAiTurnState.state === "completed"
                       ? "Đã trả lời"
                       : "Lỗi Ask AI"}
@@ -242,45 +284,75 @@ export function LiveCallView() {
               type="text"
               value={question}
               onChange={(ev) => setQuestion(ev.target.value)}
-              placeholder="Hỏi AI ngay (ví dụ: Tóm tắt yêu cầu giá của đối tác)..."
+              disabled={isAwaitingApproval}
+              placeholder={
+                isAwaitingApproval
+                  ? "Đang chờ phê duyệt công cụ MCP để hoàn tất lượt Ask AI..."
+                  : "Hỏi AI ngay (ví dụ: Tóm tắt yêu cầu giá của đối tác)..."
+              }
             />
-            <button type="submit" className="btn btn-primary" disabled={askingAi}>
-              {askingAi ? "Đang hỏi..." : "Ask AI"}
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={askingAi || isAwaitingApproval}
+            >
+              {isAwaitingApproval
+                ? "Chờ duyệt..."
+                : askingAi
+                  ? "Đang hỏi..."
+                  : "Ask AI"}
             </button>
           </form>
+
+          {isAwaitingApproval && (
+            <div className="awaiting-banner" role="status">
+              Ask AI đang tạm dừng chờ bạn phê duyệt đề xuất MCP
+              {awaitingProposalId ? ` (${awaitingProposalId})` : ""} bên dưới để tiếp tục trả lời.
+            </div>
+          )}
 
           {aiError && <div className="inline-alert">{aiError}</div>}
 
           {pendingProposals.length > 0 && (
-            <div className="proposal-stack">
-              {pendingProposals.map((proposal) => (
-                <div key={proposal.id} className="proposal-card">
-                  <div className="proposal-head">
-                    <span className="pill pill-warn">Cần phê duyệt MCP</span>
-                    <strong>
-                      {proposal.server_id} / {proposal.tool_name}
-                    </strong>
+            <div className="proposal-stack" aria-label="Hàng đợi phê duyệt MCP">
+              {pendingProposals.map((proposal) => {
+                const isBusyProposal = resolvingProposalId === proposal.id;
+                return (
+                  <div key={proposal.id} className="proposal-card">
+                    <div className="proposal-head">
+                      <div className="meta-line">
+                        <span className="pill pill-warn">Cần phê duyệt MCP</span>
+                        <span className={`origin-badge origin-${proposal.origin}`}>
+                          {mcpOriginLabel(proposal.origin)}
+                        </span>
+                      </div>
+                      <strong>
+                        {proposal.server_id} / {proposal.tool_name}
+                      </strong>
+                    </div>
+                    <p>{proposal.reason}</p>
+                    <pre className="code-snippet">{proposal.arguments_json}</pre>
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={isBusyProposal}
+                        onClick={() => void approveMcpTool(proposal.id)}
+                      >
+                        {isBusyProposal ? "Đang xử lý..." : "Chấp thuận"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={isBusyProposal}
+                        onClick={() => void rejectMcpTool(proposal.id)}
+                      >
+                        Từ chối
+                      </button>
+                    </div>
                   </div>
-                  <p>{proposal.reason}</p>
-                  <pre className="code-snippet">{proposal.arguments_json}</pre>
-                  <div className="proposal-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void approveMcpTool(proposal.id)}
-                    >
-                      Chấp thuận
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => void rejectMcpTool(proposal.id)}
-                    >
-                      Từ chối
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -300,27 +372,69 @@ export function LiveCallView() {
                   </div>
                   <h4>{card.title}</h4>
                   <p>{card.content}</p>
+                  {card.source_mcp_invocation_ids.length > 0 && (
+                    <div className="provenance-row" aria-label="Nguồn dữ liệu MCP">
+                      {card.source_mcp_invocation_ids.map((invId) => {
+                        const matched = invocationById.get(invId);
+                        const label = matched
+                          ? `Nguồn MCP: ${matched.server_id}/${matched.tool_name}`
+                          : `Nguồn MCP: ${invId}`;
+                        return (
+                          <span
+                            key={invId}
+                            className="provenance-badge"
+                            title={matched?.result_summary ?? invId}
+                          >
+                            {label}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                 </article>
               ))
             )}
           </div>
 
-          {!compactMode && invocations.length > 0 && (
-            <div className="mcp-audit">
-              <h4>Nhật ký công cụ MCP ({invocations.length})</h4>
-              <ul>
-                {invocations.slice(-4).map((inv) => (
-                  <li key={inv.id}>
-                    <span>
-                      {inv.server_id}/{inv.tool_name}
-                    </span>
-                    <span className="pill">{inv.status}</span>
-                    {inv.result_summary && (
-                      <span className="muted-text">{inv.result_summary}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
+          {invocations.length > 0 && (
+            <div className="mcp-audit" aria-label="Kết quả công cụ MCP">
+              <h4>Kết quả MCP ({invocations.length})</h4>
+              <div className="mcp-result-list">
+                {[...invocations]
+                  .reverse()
+                  .slice(0, compactMode ? 2 : 6)
+                  .map((inv) => (
+                    <article key={inv.id} className="mcp-result-card">
+                      <div className="proposal-head">
+                        <div className="meta-line">
+                          <strong>
+                            {inv.server_id}/{inv.tool_name}
+                          </strong>
+                          <span className={`origin-badge origin-${inv.origin}`}>
+                            {mcpOriginLabel(inv.origin)}
+                          </span>
+                        </div>
+                        <div className="meta-line">
+                          <span
+                            className={`pill ${
+                              inv.status === "completed"
+                                ? "pill-ok"
+                                : inv.status === "rejected" || inv.status === "failed"
+                                  ? "pill-warn"
+                                  : ""
+                            }`}
+                          >
+                            {inv.status}
+                          </span>
+                          <span className="tabular">{inv.duration_ms}ms</span>
+                        </div>
+                      </div>
+                      {inv.result_summary && (
+                        <p className="muted-text">{inv.result_summary}</p>
+                      )}
+                    </article>
+                  ))}
+              </div>
             </div>
           )}
         </section>

@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
-use core_types::{CoachingCard, LanguageMode, McpInvocationRecord, SummaryDocument};
+use core_types::{LanguageMode, McpInvocationRecord, SummaryDocument};
 use tauri::{LogicalSize, Size, State, WebviewWindow};
 
 use crate::dto::{
-    AppSettingsDto, AudioDevicesDto, BootstrapStateDto, ExportMarkdownResultDto, MeetingDetailDto,
-    MeetingRecordDto, MeetingSearchHitDto, ModelStatusDto, SaveAppSettingsInput,
-    SessionSnapshotDto, StartMeetingRequest, UpsertWebhookInput, WebhookEndpointDto,
+    AppSettingsDto, AskAiTurnResponseDto, AudioDevicesDto, BootstrapStateDto,
+    ExportMarkdownResultDto, McpProposalResolutionDto, McpServerDto, McpServerTestResultDto,
+    MeetingDetailDto, MeetingRecordDto, MeetingSearchHitDto, ModelStatusDto,
+    RunPreCallMcpToolInput, SaveAppSettingsInput, SessionSnapshotDto, SetMcpToolPolicyInput,
+    StartMeetingRequest, UpsertMcpServerInput, UpsertWebhookInput, WebhookEndpointDto,
     WebhookOutboxDto,
 };
 use crate::error::AppError;
@@ -179,46 +181,129 @@ pub async fn finalize_recovered_meeting(
     manager.finalize_recovered_meeting(&meeting_id).await
 }
 
-/// Runs an ad-hoc Ask AI query grounded in the current or latest transcript.
+/// Runs an interactive Ask AI query with full MCP tool calling and approval suspend/resume.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidInput`] or [`AppError::Agent`] on failure.
+/// Returns [`AppError::InvalidInput`], [`AppError::Agent`], or [`AppError::Mcp`] on failure.
 #[tauri::command]
 #[specta::specta]
 pub async fn ask_ai_now(
     manager: State<'_, SharedSessionManager>,
     question: String,
-) -> Result<CoachingCard, AppError> {
+) -> Result<AskAiTurnResponseDto, AppError> {
     manager.ask_ai_now(&question).await
 }
 
-/// Approves a pending MCP tool invocation proposal.
+/// Approves a pending MCP tool invocation proposal, executes the tool, and resumes any paused Ask AI turn.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidInput`] or [`AppError::Storage`] on failure.
+/// Returns [`AppError::NoActiveSession`], [`AppError::InvalidInput`], [`AppError::Agent`], or [`AppError::Mcp`] on failure.
 #[tauri::command]
 #[specta::specta]
 pub async fn approve_mcp_tool(
     manager: State<'_, SharedSessionManager>,
     proposal_id: String,
-) -> Result<McpInvocationRecord, AppError> {
+) -> Result<McpProposalResolutionDto, AppError> {
     manager.approve_mcp_tool(&proposal_id).await
 }
 
-/// Rejects a pending MCP tool invocation proposal.
+/// Rejects a pending MCP tool invocation proposal and resumes any paused Ask AI turn without executing the tool.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidInput`] or [`AppError::Storage`] on failure.
+/// Returns [`AppError::NoActiveSession`], [`AppError::InvalidInput`], or [`AppError::Agent`] on failure.
 #[tauri::command]
 #[specta::specta]
 pub async fn reject_mcp_tool(
     manager: State<'_, SharedSessionManager>,
     proposal_id: String,
-) -> Result<McpInvocationRecord, AppError> {
+) -> Result<McpProposalResolutionDto, AppError> {
     manager.reject_mcp_tool(&proposal_id).await
+}
+
+/// Lists configured MCP servers with live connection status, discovered tools, and `has_auth_token` flags.
+///
+/// # Errors
+///
+/// Returns [`AppError`] on unexpected runtime failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_mcp_servers(
+    manager: State<'_, SharedSessionManager>,
+) -> Result<Vec<McpServerDto>, AppError> {
+    manager.list_mcp_servers().await
+}
+
+/// Creates or updates an MCP server (`stdio` or `streamable_http`), storing Bearer tokens only in OS credential storage.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidInput`], [`AppError::SecretStore`], or [`AppError::Mcp`] on failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_mcp_server(
+    manager: State<'_, SharedSessionManager>,
+    input: UpsertMcpServerInput,
+) -> Result<Vec<McpServerDto>, AppError> {
+    manager.upsert_mcp_server(input).await
+}
+
+/// Deletes an MCP server configuration, disconnects it, and removes its stored Bearer token if unused.
+///
+/// # Errors
+///
+/// Returns [`AppError::Mcp`] or [`AppError::SecretStore`] on failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_mcp_server(
+    manager: State<'_, SharedSessionManager>,
+    server_id: String,
+) -> Result<Vec<McpServerDto>, AppError> {
+    manager.delete_mcp_server(&server_id).await
+}
+
+/// Tests connectivity to a configured MCP server and returns discovered tools or a redacted error.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidInput`] or [`AppError::SecretStore`] on lookup failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn test_mcp_server(
+    manager: State<'_, SharedSessionManager>,
+    server_id: String,
+) -> Result<McpServerTestResultDto, AppError> {
+    manager.test_mcp_server(&server_id).await
+}
+
+/// Updates the execution policy (`auto_read_only`, `require_approval`, or `disabled`) for a single MCP tool.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidInput`] or [`AppError::Mcp`] on validation or save failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_mcp_tool_policy(
+    manager: State<'_, SharedSessionManager>,
+    input: SetMcpToolPolicyInput,
+) -> Result<McpServerDto, AppError> {
+    manager.set_mcp_tool_policy(input).await
+}
+
+/// Executes an MCP tool manually during pre-call preparation to pull context into the pre-call brief.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidInput`], [`AppError::Mcp`], or [`AppError::Agent`] on failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn run_pre_call_mcp_tool(
+    manager: State<'_, SharedSessionManager>,
+    input: RunPreCallMcpToolInput,
+) -> Result<McpInvocationRecord, AppError> {
+    manager.run_pre_call_mcp_tool(input).await
 }
 
 /// Fetches full meeting details, summary, transcript, and webhook outbox state.
@@ -418,24 +503,37 @@ pub async fn download_model(
     manager.download_model(&model_id).await
 }
 
-/// Toggles compact always-on-top floating mode for the live call window.
+/// Toggles compact always-on-top floating mode for the live call window and updates snapshot state.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Internal`] if window resizing or always-on-top fails.
 #[tauri::command]
 #[specta::specta]
-pub fn set_compact_mode(window: WebviewWindow, compact: bool) -> Result<(), AppError> {
+pub fn set_compact_mode(
+    window: WebviewWindow,
+    manager: State<'_, SharedSessionManager>,
+    compact: bool,
+) -> Result<SessionSnapshotDto, AppError> {
     window
         .set_always_on_top(compact)
         .map_err(|err| AppError::Internal(format!("set always_on_top failed: {err}")))?;
-    let size = if compact {
-        Size::Logical(LogicalSize::new(420.0, 640.0))
+    let (min_size, target_size) = if compact {
+        (
+            Size::Logical(LogicalSize::new(360.0, 480.0)),
+            Size::Logical(LogicalSize::new(420.0, 640.0)),
+        )
     } else {
-        Size::Logical(LogicalSize::new(1280.0, 840.0))
+        (
+            Size::Logical(LogicalSize::new(960.0, 640.0)),
+            Size::Logical(LogicalSize::new(1280.0, 840.0)),
+        )
     };
     window
-        .set_size(size)
+        .set_min_size(Some(min_size))
+        .map_err(|err| AppError::Internal(format!("set window min_size failed: {err}")))?;
+    window
+        .set_size(target_size)
         .map_err(|err| AppError::Internal(format!("set window size failed: {err}")))?;
-    Ok(())
+    Ok(manager.set_compact_mode(compact))
 }

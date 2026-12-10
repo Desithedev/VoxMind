@@ -3,9 +3,13 @@ import {
   commands,
   events,
   type AppSettingsDto,
+  type McpServerDto,
+  type McpServerTestResultDto,
   type ModelDownloadProgressEvent,
   type ModelStatusDto,
   type SaveAppSettingsInput,
+  type SetMcpToolPolicyInput,
+  type UpsertMcpServerInput,
   type UpsertWebhookInput,
   type WebhookEndpointDto,
 } from "../bindings";
@@ -17,6 +21,9 @@ export interface SettingsStoreState {
   settings: AppSettingsDto | null;
   models: ModelStatusDto[];
   webhooks: WebhookEndpointDto[];
+  mcpServers: McpServerDto[];
+  mcpTestResults: Record<string, McpServerTestResultDto>;
+  testingMcpServerId: string | null;
   downloadProgress: Record<string, ModelDownloadProgressEvent>;
   activeModelTab: ModelCatalogTab;
   downloadingModelId: string | null;
@@ -29,6 +36,7 @@ export interface SettingsStoreState {
     settings: AppSettingsDto,
     models: ModelStatusDto[],
     webhooks: WebhookEndpointDto[],
+    mcpServers?: McpServerDto[],
   ) => void;
   refreshSettings: () => Promise<AppSettingsDto | null>;
   refreshModels: () => Promise<ModelStatusDto[]>;
@@ -37,6 +45,11 @@ export interface SettingsStoreState {
   downloadModel: (modelId: string) => Promise<ModelStatusDto | null>;
   upsertWebhook: (input: UpsertWebhookInput) => Promise<WebhookEndpointDto[] | null>;
   deleteWebhook: (endpointId: string) => Promise<WebhookEndpointDto[] | null>;
+  refreshMcpServers: () => Promise<McpServerDto[]>;
+  upsertMcpServer: (input: UpsertMcpServerInput) => Promise<McpServerDto[] | null>;
+  deleteMcpServer: (serverId: string) => Promise<McpServerDto[] | null>;
+  testMcpServer: (serverId: string) => Promise<McpServerTestResultDto | null>;
+  setMcpToolPolicy: (input: SetMcpToolPolicyInput) => Promise<McpServerDto | null>;
   setDownloadProgress: (progress: ModelDownloadProgressEvent) => void;
   bindEventListeners: () => Promise<() => void>;
 }
@@ -45,6 +58,9 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   settings: null,
   models: [],
   webhooks: [],
+  mcpServers: [],
+  mcpTestResults: {},
+  testingMcpServerId: null,
   downloadProgress: {},
   activeModelTab: "mit",
   downloadingModelId: null,
@@ -56,11 +72,12 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
 
   setActiveModelTab: (tab) => set({ activeModelTab: tab }),
 
-  hydrateFromBootstrap: (settings, models, webhooks) =>
+  hydrateFromBootstrap: (settings, models, webhooks, mcpServers = []) =>
     set({
       settings,
       models,
       webhooks,
+      mcpServers,
       error: null,
     }),
 
@@ -151,6 +168,82 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
       const endpoints = await commands.deleteWebhookEndpoint(endpointId);
       set({ webhooks: endpoints, saving: false });
       return endpoints;
+    } catch (err) {
+      set({ saving: false, error: formatAppError(err) });
+      return null;
+    }
+  },
+
+  refreshMcpServers: async () => {
+    set({ loading: true, error: null });
+    try {
+      const mcpServers = await commands.listMcpServers();
+      set({ mcpServers, loading: false });
+      return mcpServers;
+    } catch (err) {
+      set({ loading: false, error: formatAppError(err) });
+      return get().mcpServers;
+    }
+  },
+
+  upsertMcpServer: async (input) => {
+    set({ saving: true, error: null });
+    try {
+      // Write-only Bearer token passes straight to Rust SecretStore; only has_auth_token returns.
+      const mcpServers = await commands.upsertMcpServer(input);
+      set({ mcpServers, saving: false });
+      return mcpServers;
+    } catch (err) {
+      set({ saving: false, error: formatAppError(err) });
+      return null;
+    }
+  },
+
+  deleteMcpServer: async (serverId) => {
+    set({ saving: true, error: null });
+    try {
+      const mcpServers = await commands.deleteMcpServer(serverId);
+      set((state) => {
+        const nextResults = { ...state.mcpTestResults };
+        delete nextResults[serverId];
+        return { mcpServers, mcpTestResults: nextResults, saving: false };
+      });
+      return mcpServers;
+    } catch (err) {
+      set({ saving: false, error: formatAppError(err) });
+      return null;
+    }
+  },
+
+  testMcpServer: async (serverId) => {
+    set({ testingMcpServerId: serverId, error: null });
+    try {
+      const result = await commands.testMcpServer(serverId);
+      const mcpServers = await commands.listMcpServers();
+      set((state) => ({
+        testingMcpServerId: null,
+        mcpServers,
+        mcpTestResults: {
+          ...state.mcpTestResults,
+          [serverId]: result,
+        },
+      }));
+      return result;
+    } catch (err) {
+      set({ testingMcpServerId: null, error: formatAppError(err) });
+      return null;
+    }
+  },
+
+  setMcpToolPolicy: async (input) => {
+    set({ saving: true, error: null });
+    try {
+      const updated = await commands.setMcpToolPolicy(input);
+      set((state) => ({
+        saving: false,
+        mcpServers: state.mcpServers.map((srv) => (srv.id === updated.id ? updated : srv)),
+      }));
+      return updated;
     } catch (err) {
       set({ saving: false, error: formatAppError(err) });
       return null;

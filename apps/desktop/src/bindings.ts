@@ -103,29 +103,77 @@ export const commands = {
 	 */
 	finalizeRecoveredMeeting: (meetingId: string, options?: InvokeOptions) => __TAURI_INVOKE<MeetingDetailDto>("finalize_recovered_meeting", { meetingId }, options),
 	/**
-	 *  Runs an ad-hoc Ask AI query grounded in the current or latest transcript.
+	 *  Runs an interactive Ask AI query with full MCP tool calling and approval suspend/resume.
 	 * 
 	 *  # Errors
 	 * 
-	 *  Returns [`AppError::InvalidInput`] or [`AppError::Agent`] on failure.
+	 *  Returns [`AppError::InvalidInput`], [`AppError::Agent`], or [`AppError::Mcp`] on failure.
 	 */
-	askAiNow: (question: string, options?: InvokeOptions) => __TAURI_INVOKE<CoachingCard>("ask_ai_now", { question }, options),
+	askAiNow: (question: string, options?: InvokeOptions) => __TAURI_INVOKE<AskAiTurnResponseDto>("ask_ai_now", { question }, options),
 	/**
-	 *  Approves a pending MCP tool invocation proposal.
+	 *  Approves a pending MCP tool invocation proposal, executes the tool, and resumes any paused Ask AI turn.
 	 * 
 	 *  # Errors
 	 * 
-	 *  Returns [`AppError::InvalidInput`] or [`AppError::Storage`] on failure.
+	 *  Returns [`AppError::NoActiveSession`], [`AppError::InvalidInput`], [`AppError::Agent`], or [`AppError::Mcp`] on failure.
 	 */
-	approveMcpTool: (proposalId: string, options?: InvokeOptions) => __TAURI_INVOKE<McpInvocationRecord>("approve_mcp_tool", { proposalId }, options),
+	approveMcpTool: (proposalId: string, options?: InvokeOptions) => __TAURI_INVOKE<McpProposalResolutionDto>("approve_mcp_tool", { proposalId }, options),
 	/**
-	 *  Rejects a pending MCP tool invocation proposal.
+	 *  Rejects a pending MCP tool invocation proposal and resumes any paused Ask AI turn without executing the tool.
 	 * 
 	 *  # Errors
 	 * 
-	 *  Returns [`AppError::InvalidInput`] or [`AppError::Storage`] on failure.
+	 *  Returns [`AppError::NoActiveSession`], [`AppError::InvalidInput`], or [`AppError::Agent`] on failure.
 	 */
-	rejectMcpTool: (proposalId: string, options?: InvokeOptions) => __TAURI_INVOKE<McpInvocationRecord>("reject_mcp_tool", { proposalId }, options),
+	rejectMcpTool: (proposalId: string, options?: InvokeOptions) => __TAURI_INVOKE<McpProposalResolutionDto>("reject_mcp_tool", { proposalId }, options),
+	/**
+	 *  Lists configured MCP servers with live connection status, discovered tools, and `has_auth_token` flags.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError`] on unexpected runtime failure.
+	 */
+	listMcpServers: (options?: InvokeOptions) => __TAURI_INVOKE<McpServerDto[]>("list_mcp_servers", undefined, options),
+	/**
+	 *  Creates or updates an MCP server (`stdio` or `streamable_http`), storing Bearer tokens only in OS credential storage.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError::InvalidInput`], [`AppError::SecretStore`], or [`AppError::Mcp`] on failure.
+	 */
+	upsertMcpServer: (input: UpsertMcpServerInput, options?: InvokeOptions) => __TAURI_INVOKE<McpServerDto[]>("upsert_mcp_server", { input }, options),
+	/**
+	 *  Deletes an MCP server configuration, disconnects it, and removes its stored Bearer token if unused.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError::Mcp`] or [`AppError::SecretStore`] on failure.
+	 */
+	deleteMcpServer: (serverId: string, options?: InvokeOptions) => __TAURI_INVOKE<McpServerDto[]>("delete_mcp_server", { serverId }, options),
+	/**
+	 *  Tests connectivity to a configured MCP server and returns discovered tools or a redacted error.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError::InvalidInput`] or [`AppError::SecretStore`] on lookup failure.
+	 */
+	testMcpServer: (serverId: string, options?: InvokeOptions) => __TAURI_INVOKE<McpServerTestResultDto>("test_mcp_server", { serverId }, options),
+	/**
+	 *  Updates the execution policy (`auto_read_only`, `require_approval`, or `disabled`) for a single MCP tool.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError::InvalidInput`] or [`AppError::Mcp`] on validation or save failure.
+	 */
+	setMcpToolPolicy: (input: SetMcpToolPolicyInput, options?: InvokeOptions) => __TAURI_INVOKE<McpServerDto>("set_mcp_tool_policy", { input }, options),
+	/**
+	 *  Executes an MCP tool manually during pre-call preparation to pull context into the pre-call brief.
+	 * 
+	 *  # Errors
+	 * 
+	 *  Returns [`AppError::InvalidInput`], [`AppError::Mcp`], or [`AppError::Agent`] on failure.
+	 */
+	runPreCallMcpTool: (input: RunPreCallMcpToolInput, options?: InvokeOptions) => __TAURI_INVOKE<McpInvocationRecord>("run_pre_call_mcp_tool", { input }, options),
 	/**
 	 *  Fetches full meeting details, summary, transcript, and webhook outbox state.
 	 * 
@@ -239,13 +287,13 @@ export const commands = {
 	 */
 	downloadModel: (modelId: string, options?: InvokeOptions) => __TAURI_INVOKE<ModelStatusDto>("download_model", { modelId }, options),
 	/**
-	 *  Toggles compact always-on-top floating mode for the live call window.
+	 *  Toggles compact always-on-top floating mode for the live call window and updates snapshot state.
 	 * 
 	 *  # Errors
 	 * 
 	 *  Returns [`AppError::Internal`] if window resizing or always-on-top fails.
 	 */
-	setCompactMode: (compact: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_compact_mode", { compact }, options),
+	setCompactMode: (compact: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSnapshotDto>("set_compact_mode", { compact }, options),
 };
 
 /** Events */
@@ -295,6 +343,8 @@ export type AppError =
 { kind: "storage"; message: string } | 
 /**  Hybrid LLM or post-call summarization error (API keys are redacted). */
 { kind: "agent"; message: string } | 
+/**  MCP host configuration, connection, policy, or tool execution error (tokens redacted). */
+{ kind: "mcp"; message: string } | 
 /**  OS credential manager (`SecretStore`) read/write error. */
 { kind: "secret_store"; message: string } | 
 /**  Invalid user input or configuration value. */
@@ -342,6 +392,20 @@ export type AppSettingsDto = {
 	cloud_stt_secret_ref: string,
 	/**  Whether a cloud STT API key is currently present in OS credential storage. */
 	has_cloud_stt_api_key: boolean,
+};
+
+/**  Response returned by `ask_ai_now`, capturing either completion or a tool-approval pause. */
+export type AskAiTurnResponseDto = {
+	/**  Unique identifier of this Ask AI turn. */
+	ask_id: string,
+	/**  Current Ask AI state (`completed` or `awaiting_tool_approval`). */
+	state: AskAiTurnState,
+	/**  Completed `ManualAnswer` card when the turn finished immediately. */
+	card: CoachingCard | null,
+	/**  Pending MCP tool proposal when the turn paused for one-tap approval. */
+	pending_proposal: McpToolProposal | null,
+	/**  Any `AutoReadOnly` MCP invocations executed during this turn slice. */
+	mcp_records: McpInvocationRecord[],
 };
 
 /**  Execution state of an interactive Ask AI turn that may pause for MCP tool approval. */
@@ -421,6 +485,8 @@ export type BootstrapStateDto = {
 	models: ModelStatusDto[],
 	/**  Configured webhook endpoints with `has_secret` flags. */
 	webhooks: WebhookEndpointDto[],
+	/**  Configured MCP servers with live pool states, discovered tools, and `has_auth_token` flags. */
+	mcp_servers: McpServerDto[],
 	/**  Recent meeting history ordered newest-first. */
 	recent_meetings: MeetingRecordDto[],
 };
@@ -579,10 +645,87 @@ export type McpProposalEvent = {
 	proposal: McpToolProposal,
 };
 
+/**  Response returned by `approve_mcp_tool` and `reject_mcp_tool`. */
+export type McpProposalResolutionDto = {
+	/**  Final persisted MCP invocation audit record (`completed`, `failed`, or `rejected`). */
+	record: McpInvocationRecord,
+	/**  Resumed Ask AI turn outcome when the proposal had paused an Ask AI request. */
+	resumed_ask_ai: AskAiTurnResponseDto | null,
+};
+
 /**  Completed, rejected, or failed MCP tool invocation update. */
 export type McpResultEvent = {
 	/**  Persisted MCP invocation record. */
 	record: McpInvocationRecord,
+};
+
+/**  Sanitized MCP server configuration and live connection state returned to the UI. */
+export type McpServerDto = {
+	/**  Stable unique server identifier. */
+	id: string,
+	/**  Human-readable display name. */
+	name: string,
+	/**  Whether this server is enabled for live and pre-call use. */
+	enabled: boolean,
+	/**  Optional server-wide default policy override. */
+	default_tool_policy: ToolPolicyDto | null,
+	/**  User-configured per-tool policy overrides keyed by tool name. */
+	tool_policies: { [key in string]: ToolPolicyDto },
+	/**  Sanitized transport settings. */
+	transport: McpTransportDto,
+	/**  Whether a Bearer token is stored in OS credential storage for this server. */
+	has_auth_token: boolean,
+	/**  Current pool connection state. */
+	state: McpServerStateDto,
+	/**  Number of automatic restarts since the last explicit connect. */
+	restart_count: number,
+	/**  Most recent secret-redacted error message, if any. */
+	last_error: string | null,
+	/**  Cached tools discovered from this server, if connected. */
+	tools: McpToolDescriptorDto[],
+};
+
+/**  Runtime connection status of a configured MCP server. */
+export type McpServerStateDto = 
+/**  Configured on disk but not currently connected in the pool. */
+"disconnected" | 
+/**  Connected and serving MCP requests. */
+"connected" | 
+/**  Transport dropped; next request will attempt an automatic restart within budget. */
+"crashed" | 
+/**  Handshake failed or automatic restart budget was exhausted. */
+"failed";
+
+/**  Result returned by `test_mcp_server` after attempting handshake and tool discovery. */
+export type McpServerTestResultDto = {
+	/**  Identifier of the tested server. */
+	server_id: string,
+	/**  Whether connecting and listing tools succeeded. */
+	ok: boolean,
+	/**  Resulting pool connection state. */
+	state: McpServerStateDto,
+	/**  Number of tools discovered on success. */
+	tool_count: number,
+	/**  Discovered tools with resolved effective policies. */
+	tools: McpToolDescriptorDto[],
+	/**  Secret-redacted error message on failure. */
+	error: string | null,
+};
+
+/**  Sanitized MCP tool descriptor with resolved effective policy. */
+export type McpToolDescriptorDto = {
+	/**  Owning MCP server identifier. */
+	server_id: string,
+	/**  Tool name advertised by the MCP server. */
+	tool_name: string,
+	/**  Optional human-readable description. */
+	description: string | null,
+	/**  JSON Schema of tool arguments serialized as JSON text. */
+	input_schema_json: string,
+	/**  Server-provided `readOnlyHint` annotation, if declared. */
+	read_only_hint: boolean | null,
+	/**  Effective execution policy after applying default-deny rules and user overrides. */
+	effective_policy: ToolPolicyDto,
 };
 
 /**  Proposal for a guarded MCP tool invocation awaiting one-tap user confirmation. */
@@ -604,6 +747,42 @@ export type McpToolProposal = {
 	/**  Creation timestamp relative to session start in milliseconds. */
 	created_at_ms: number,
 };
+
+/**  Sanitized MCP transport descriptor returned to the UI (never includes raw Bearer tokens). */
+export type McpTransportDto = 
+/**  Local child process spawned directly without a shell over stdio. */
+{ type: "stdio"; 
+/**  Executable path or program name resolved via `PATH`. */
+command: string; 
+/**  Verbatim command-line arguments passed to the child process. */
+args: string[]; 
+/**  Extra environment variables supplied to the child process. */
+env: { [key in string]: string } } | 
+/**  Remote MCP server accessed via Streamable HTTP. */
+{ type: "streamable_http"; 
+/**  Validated `http` or `https` endpoint URL without embedded credentials. */
+url: string; 
+/**  Opaque OS keyring reference for the optional Bearer token. */
+auth_secret_ref: string | null; 
+/**  Whether a Bearer token is currently stored in OS credential storage. */
+has_auth_token: boolean };
+
+/**  Write-only MCP transport configuration accepted by `upsert_mcp_server`. */
+export type McpTransportInput = 
+/**  Local stdio child process settings. */
+{ type: "stdio"; 
+/**  Executable path or program name. */
+command: string; 
+/**  Verbatim command-line arguments. */
+args: string[]; 
+/**  Extra environment variables. */
+env: { [key in string]: string } } | 
+/**  Remote Streamable HTTP settings. */
+{ type: "streamable_http"; 
+/**  Endpoint URL (`http` or `https` without userinfo credentials). */
+url: string; 
+/**  Optional keyring reference key (defaults automatically when `auth_token` is provided). */
+auth_secret_ref: string | null };
 
 /**  Complete post-call or historical meeting snapshot. */
 export type MeetingDetailDto = {
@@ -734,6 +913,16 @@ export type ModelStatusDto = {
 	missing_files: string[],
 };
 
+/**  Input payload for running an MCP tool manually during pre-call preparation. */
+export type RunPreCallMcpToolInput = {
+	/**  Target MCP server identifier. */
+	server_id: string,
+	/**  Target tool name to execute. */
+	tool_name: string,
+	/**  JSON object string representing tool arguments (empty or `"{}"` for none). */
+	arguments_json: string,
+};
+
 /**  Write-only settings payload carrying optional secret updates into OS credential storage. */
 export type SaveAppSettingsInput = {
 	/**  Updated configuration fields. */
@@ -758,6 +947,8 @@ export type SessionSnapshotDto = {
 	stt_mode: SttMode,
 	/**  Active spoken language mode. */
 	language_mode: LanguageMode,
+	/**  Whether the desktop window is currently in compact always-on-top mode. */
+	compact_mode: boolean,
 	/**  Non-fatal notice explaining automatic fallback or summary status, if any. */
 	fallback_notice: string | null,
 	/**  Any meetings automatically recovered from a prior crash on startup. */
@@ -795,6 +986,16 @@ export type SessionStateEvent = {
 	fallback_notice: string | null,
 	/**  Optional error message when `state == Error`. */
 	error_message: string | null,
+};
+
+/**  Input payload for updating a single MCP tool's execution policy. */
+export type SetMcpToolPolicyInput = {
+	/**  Target MCP server identifier. */
+	server_id: string,
+	/**  Target MCP tool name. */
+	tool_name: string,
+	/**  New execution policy (`auto_read_only`, `require_approval`, or `disabled`). */
+	policy: ToolPolicyDto,
 };
 
 /**  Identifies which side of the conversation an audio stream or utterance belongs to. */
@@ -841,6 +1042,15 @@ export type SummaryDocument = {
 	action_items: ActionItem[],
 };
 
+/**  Execution policy selectable for an MCP tool. */
+export type ToolPolicyDto = 
+/**  Runs automatically without prompting (read-only tools only). */
+"auto_read_only" | 
+/**  Prompts for one-tap user confirmation before execution (safe default). */
+"require_approval" | 
+/**  Hidden from the LLM catalog and blocked from execution. */
+"disabled";
+
 /**  Unified transcript segment emitted by local or cloud STT providers. */
 export type TranscriptEvent = {
 	/**  Identifier of the meeting session that produced this event. */
@@ -867,6 +1077,24 @@ export type TranscriptEvent = {
 export type TranscriptStreamEvent = {
 	/**  Transcript hypothesis or finalized segment. */
 	segment: TranscriptEvent,
+};
+
+/**  Write-only payload for creating or updating an MCP server configuration. */
+export type UpsertMcpServerInput = {
+	/**  Stable unique server identifier. */
+	id: string,
+	/**  Human-readable display name. */
+	name: string,
+	/**  Whether this server is enabled. */
+	enabled: boolean,
+	/**  Optional server-wide default policy override. */
+	default_tool_policy: ToolPolicyDto | null,
+	/**  Per-tool policy overrides keyed by tool name. */
+	tool_policies: { [key in string]: ToolPolicyDto },
+	/**  Transport settings (`stdio` or `streamable_http`). */
+	transport: McpTransportInput,
+	/**  Write-only Bearer token (`None` keeps existing token, `""` clears it). */
+	auth_token: string | null,
 };
 
 /**  Write-only payload for creating or updating a webhook endpoint and optional HMAC secret. */

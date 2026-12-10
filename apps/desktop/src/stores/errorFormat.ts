@@ -21,6 +21,7 @@ export function formatAppError(err: unknown): string {
       case "stt":
       case "storage":
       case "agent":
+      case "mcp":
       case "secret_store":
       case "invalid_input":
       case "io":

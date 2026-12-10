@@ -122,10 +122,17 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
       const boot = await commands.bootstrapState();
       useSettingsStore
         .getState()
-        .hydrateFromBootstrap(boot.settings, boot.models, boot.webhooks);
+        .hydrateFromBootstrap(
+          boot.settings,
+          boot.models,
+          boot.webhooks,
+          boot.mcp_servers,
+        );
+      useIntelligenceStore.getState().setMetrics(boot.session.metrics);
 
       set({
         session: boot.session,
+        compactMode: boot.session.compact_mode,
         audioDevices: boot.audio_devices,
         recentMeetings: boot.recent_meetings,
         activeRoute: routeForSessionState(boot.session.state, "pre_call", false),
@@ -337,8 +344,11 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
   setCompactMode: async (compact) => {
     set({ error: null });
     try {
-      await commands.setCompactMode(compact);
-      set({ compactMode: compact });
+      const updated = await commands.setCompactMode(compact);
+      set((state) => ({
+        compactMode: updated?.compact_mode ?? compact,
+        session: updated ?? state.session,
+      }));
     } catch (err) {
       set({ error: formatAppError(err) });
     }
@@ -510,6 +520,7 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
         }));
       }),
       events.metricsEvent.listen((ev) => {
+        useIntelligenceStore.getState().setMetrics(ev.payload.metrics);
         set((state) => ({
           session: state.session
             ? { ...state.session, metrics: ev.payload.metrics }

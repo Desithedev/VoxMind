@@ -3,15 +3,21 @@ import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import {
   events,
   type AppSettingsDto,
+  type AskAiTurnResponseDto,
   type BootstrapStateDto,
   type CoachingCard,
   type McpInvocationRecord,
+  type McpProposalResolutionDto,
+  type McpServerDto,
+  type McpServerTestResultDto,
   type MeetingDetailDto,
   type MeetingMetrics,
   type ModelStatusDto,
   type SaveAppSettingsInput,
   type SessionSnapshotDto,
+  type SetMcpToolPolicyInput,
   type StartMeetingRequest,
+  type UpsertMcpServerInput,
   type UpsertWebhookInput,
   type WebhookEndpointDto,
 } from "../bindings";
@@ -265,6 +271,7 @@ describe("useSessionStore", () => {
       active_title: null,
       stt_mode: "local",
       language_mode: "vietnamese",
+      compact_mode: false,
       fallback_notice: "Phat hien 1 phien bi gian doan",
       recovered_meetings: [
         {
@@ -314,6 +321,7 @@ describe("useSessionStore", () => {
               },
               models: makeModels(),
               webhooks: [],
+              mcp_servers: [],
               recent_meetings: [],
             };
             return boot;
@@ -333,6 +341,7 @@ describe("useSessionStore", () => {
               active_title: req.title,
               stt_mode: "local",
               language_mode: "vietnamese",
+              compact_mode: false,
               fallback_notice: null,
               recovered_meetings: [],
               metrics: zeroMetrics,
@@ -345,6 +354,7 @@ describe("useSessionStore", () => {
               active_title: "Daily Sync",
               stt_mode: "local",
               language_mode: "vietnamese",
+              compact_mode: false,
               fallback_notice: null,
               recovered_meetings: [],
               metrics: zeroMetrics,
@@ -356,10 +366,25 @@ describe("useSessionStore", () => {
               active_title: "Daily Sync",
               stt_mode: "local",
               language_mode: "vietnamese",
+              compact_mode: false,
               fallback_notice: null,
               recovered_meetings: [],
               metrics: zeroMetrics,
             } satisfies SessionSnapshotDto;
+          case "set_compact_mode": {
+            const compact = (payload as { compact: boolean }).compact;
+            return {
+              state: "recording",
+              active_meeting_id: "live-1",
+              active_title: "Daily Sync",
+              stt_mode: "local",
+              language_mode: "vietnamese",
+              compact_mode: compact,
+              fallback_notice: null,
+              recovered_meetings: [],
+              metrics: zeroMetrics,
+            } satisfies SessionSnapshotDto;
+          }
           case "stop_meeting":
             return makeMeetingDetail("live-1", "completed");
           case "list_meetings":
@@ -505,36 +530,184 @@ describe("useSettingsStore & useIntelligenceStore", () => {
     expect(useSettingsStore.getState().webhooks[0]?.has_secret).toBe(true);
   });
 
-  it("handles Ask AI invocation and MCP proposal approval cleanly", async () => {
+  it("handles Ask AI AwaitingToolApproval pause/resume on Approve and Reject plus MCP server CRUD without leaking Bearer tokens", async () => {
+    const rawMcpToken = "mcp-secret-bearer-token-never-in-store";
+    let serversState: McpServerDto[] = [];
+
     mockIPC(
       (cmd, payload) => {
         if (cmd === "ask_ai_now") {
           const question = (payload as { question: string }).question;
+          if (question.includes("CRM")) {
+            return {
+              ask_id: "ask-1",
+              state: {
+                state: "awaiting_tool_approval",
+                ask_id: "ask-1",
+                pending_proposal_id: "prop-1",
+              },
+              card: null,
+              pending_proposal: {
+                id: "prop-1",
+                origin: "ask_ai",
+                parent_ask_id: "ask-1",
+                server_id: "crm",
+                tool_name: "create_crm_note",
+                arguments_json: "{\"account\":\"Acme\"}",
+                reason: "Ghi nhan thong tin gia han",
+                created_at_ms: 4000,
+              },
+              mcp_records: [],
+            } satisfies AskAiTurnResponseDto;
+          }
           return {
-            id: "card-ask-1",
-            kind: "manual_answer",
-            title: "Cau tra loi nhanh",
-            content: `Tom tat cho: ${question}`,
-            source_mcp_invocation_ids: [],
-            created_at_ms: 4200,
-            triggered_by_segment_id: null,
-          } satisfies CoachingCard;
+            ask_id: "ask-direct",
+            state: { state: "completed" },
+            card: {
+              id: "card-ask-direct",
+              kind: "manual_answer",
+              title: "Cau tra loi nhanh",
+              content: `Tom tat cho: ${question}`,
+              source_mcp_invocation_ids: [],
+              created_at_ms: 4200,
+              triggered_by_segment_id: null,
+            } satisfies CoachingCard,
+            pending_proposal: null,
+            mcp_records: [],
+          } satisfies AskAiTurnResponseDto;
         }
         if (cmd === "approve_mcp_tool") {
           const proposalId = (payload as { proposalId: string }).proposalId;
-          return {
+          const record: McpInvocationRecord = {
             id: proposalId,
             origin: "ask_ai",
             parent_ask_id: "ask-1",
             server_id: "crm",
-            tool_name: "lookup_account",
+            tool_name: "create_crm_note",
             arguments_json: "{\"account\":\"Acme\"}",
             status: "completed",
             result_summary: "Active enterprise plan",
             raw_result_json: "{\"tier\":\"enterprise\"}",
             duration_ms: 120,
             created_at_ms: 4100,
-          } satisfies McpInvocationRecord;
+          };
+          return {
+            record,
+            resumed_ask_ai: {
+              ask_id: "ask-1",
+              state: { state: "completed" },
+              card: {
+                id: "card-ask-1",
+                kind: "manual_answer",
+                title: "Cap nhat CRM",
+                content: "Da luu ghi chu CRM thanh cong.",
+                source_mcp_invocation_ids: [proposalId],
+                created_at_ms: 4150,
+                triggered_by_segment_id: null,
+              },
+              pending_proposal: null,
+              mcp_records: [],
+            },
+          } satisfies McpProposalResolutionDto;
+        }
+        if (cmd === "reject_mcp_tool") {
+          const proposalId = (payload as { proposalId: string }).proposalId;
+          return {
+            record: {
+              id: proposalId,
+              origin: "auto_live",
+              parent_ask_id: null,
+              server_id: "crm",
+              tool_name: "delete_draft",
+              arguments_json: "{}",
+              status: "rejected",
+              result_summary: "User rejected MCP tool proposal.",
+              raw_result_json: null,
+              duration_ms: 0,
+              created_at_ms: 4300,
+            },
+            resumed_ask_ai: null,
+          } satisfies McpProposalResolutionDto;
+        }
+        if (cmd === "upsert_mcp_server") {
+          const input = (payload as { input: UpsertMcpServerInput }).input;
+          const hasToken = Boolean(input.auth_token && input.auth_token.trim().length > 0);
+          const dto: McpServerDto = {
+            id: input.id,
+            name: input.name,
+            enabled: input.enabled,
+            default_tool_policy: input.default_tool_policy,
+            tool_policies: input.tool_policies,
+            transport:
+              input.transport.type === "stdio"
+                ? input.transport
+                : {
+                    type: "streamable_http",
+                    url: input.transport.url,
+                    auth_secret_ref: input.transport.auth_secret_ref ?? `mcp-${input.id}`,
+                    has_auth_token: hasToken,
+                  },
+            has_auth_token: hasToken,
+            state: "disconnected",
+            restart_count: 0,
+            last_error: null,
+            tools: [],
+          };
+          serversState = [dto];
+          return serversState;
+        }
+        if (cmd === "test_mcp_server") {
+          const serverId = (payload as { serverId: string }).serverId;
+          serversState = serversState.map((s) =>
+            s.id === serverId
+              ? {
+                  ...s,
+                  state: "connected",
+                  tools: [
+                    {
+                      server_id: serverId,
+                      tool_name: "lookup_account",
+                      description: "Read account details",
+                      input_schema_json: "{}",
+                      read_only_hint: true,
+                      effective_policy: "auto_read_only",
+                    },
+                  ],
+                }
+              : s,
+          );
+          return {
+            server_id: serverId,
+            ok: true,
+            state: "connected",
+            tool_count: 1,
+            tools: serversState[0]?.tools ?? [],
+            error: null,
+          } satisfies McpServerTestResultDto;
+        }
+        if (cmd === "list_mcp_servers") {
+          return serversState;
+        }
+        if (cmd === "set_mcp_tool_policy") {
+          const input = (payload as { input: SetMcpToolPolicyInput }).input;
+          serversState = serversState.map((s) =>
+            s.id === input.server_id
+              ? {
+                  ...s,
+                  tool_policies: { ...s.tool_policies, [input.tool_name]: input.policy },
+                  tools: s.tools.map((t) =>
+                    t.tool_name === input.tool_name
+                      ? { ...t, effective_policy: input.policy }
+                      : t,
+                  ),
+                }
+              : s,
+          );
+          return serversState[0];
+        }
+        if (cmd === "delete_mcp_server") {
+          serversState = [];
+          return serversState;
         }
         return null;
       },
@@ -542,26 +715,70 @@ describe("useSettingsStore & useIntelligenceStore", () => {
     );
 
     unlistenFns.push(await useIntelligenceStore.getState().bindEventListeners());
+
+    // 1. Ask AI pauses in AwaitingToolApproval -> Approve resumes & produces grounded card.
+    const pausedTurn = await useIntelligenceStore.getState().askAiNow("Cap nhat ghi chu CRM");
+    expect(pausedTurn?.state.state).toBe("awaiting_tool_approval");
+    expect(useIntelligenceStore.getState().askAiTurnState?.state).toBe("awaiting_tool_approval");
+    expect(useIntelligenceStore.getState().pendingProposals).toHaveLength(1);
+
+    const approved = await useIntelligenceStore.getState().approveMcpTool("prop-1");
+    expect(approved?.record.status).toBe("completed");
+    expect(useIntelligenceStore.getState().pendingProposals).toHaveLength(0);
+    expect(useIntelligenceStore.getState().askAiTurnState?.state).toBe("completed");
+    expect(
+      useIntelligenceStore.getState().cards.some(
+        (c) => c.id === "card-ask-1" && c.source_mcp_invocation_ids.includes("prop-1"),
+      ),
+    ).toBe(true);
+
+    // 2. AutoLive proposal rejected via rejectMcpTool.
     await events.mcpProposalEvent.emit({
       proposal: {
-        id: "prop-1",
-        origin: "ask_ai",
-        parent_ask_id: "ask-1",
+        id: "prop-auto-2",
+        origin: "auto_live",
+        parent_ask_id: null,
         server_id: "crm",
-        tool_name: "lookup_account",
-        arguments_json: "{\"account\":\"Acme\"}",
-        reason: "Kiem tra goi dich vu hien tai",
-        created_at_ms: 4000,
+        tool_name: "delete_draft",
+        arguments_json: "{}",
+        reason: "Xoa ban nhap cu",
+        created_at_ms: 4250,
       },
     });
     expect(useIntelligenceStore.getState().pendingProposals).toHaveLength(1);
-
-    await useIntelligenceStore.getState().approveMcpTool("prop-1");
+    const rejected = await useIntelligenceStore.getState().rejectMcpTool("prop-auto-2");
+    expect(rejected?.record.status).toBe("rejected");
     expect(useIntelligenceStore.getState().pendingProposals).toHaveLength(0);
-    expect(useIntelligenceStore.getState().invocations[0]?.status).toBe("completed");
 
-    const card = await useIntelligenceStore.getState().askAiNow("Gia han hop dong bao lau?");
-    expect(card?.id).toBe("card-ask-1");
-    expect(useIntelligenceStore.getState().cards.some((c) => c.id === "card-ask-1")).toBe(true);
+    // 3. MCP server CRUD + Test + Policy without ever leaking raw Bearer token in store.
+    await useSettingsStore.getState().upsertMcpServer({
+      id: "notion",
+      name: "Notion Remote",
+      enabled: true,
+      default_tool_policy: null,
+      tool_policies: {},
+      transport: {
+        type: "streamable_http",
+        url: "https://mcp.notion.example.com/v1",
+        auth_secret_ref: "mcp_notion",
+      },
+      auth_token: rawMcpToken,
+    });
+    expect(useSettingsStore.getState().mcpServers[0]?.has_auth_token).toBe(true);
+    expect(JSON.stringify(useSettingsStore.getState())).not.toContain(rawMcpToken);
+
+    const testRes = await useSettingsStore.getState().testMcpServer("notion");
+    expect(testRes?.ok).toBe(true);
+    expect(useSettingsStore.getState().mcpServers[0]?.tools).toHaveLength(1);
+
+    await useSettingsStore.getState().setMcpToolPolicy({
+      server_id: "notion",
+      tool_name: "lookup_account",
+      policy: "disabled",
+    });
+    expect(useSettingsStore.getState().mcpServers[0]?.tools[0]?.effective_policy).toBe("disabled");
+
+    await useSettingsStore.getState().deleteMcpServer("notion");
+    expect(useSettingsStore.getState().mcpServers).toHaveLength(0);
   });
 });

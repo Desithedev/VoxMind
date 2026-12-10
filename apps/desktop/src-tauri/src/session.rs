@@ -1,22 +1,27 @@
 //! Session lifecycle state machine, audio/STT/storage/LLM orchestration, and settings persistence.
 
-use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use audio_capture::{AudioCaptureBackend, AudioCaptureEngine, CaptureSessionHandle, DspConfig};
 use chrono::Utc;
 use core_types::{
-    AskAiTurnState, CoachingCard, CoachingCardKind, LanguageMode, McpInvocationRecord,
-    McpInvocationStatus, McpToolProposal, MeetingMetrics, SessionState, SpeakerChannel, SttMode,
+    AskAiTurnState, CoachingCard, CoachingCardKind, LanguageMode, McpInvocationOrigin,
+    McpInvocationRecord, McpToolProposal, MeetingMetrics, SessionState, SpeakerChannel, SttMode,
     SummaryDocument, TranscriptEvent, VietnameseLocalPipeline,
 };
 use futures_util::StreamExt;
 use live_agent::{
-    ChatMessage, HybridLlmClient, LlmCompletionRequest, PostCallSummarizer, SummarizerConfig,
+    canonicalize_json, AskAiTurnOutcome, ChatMessage, HybridLlmClient, LiveAgentEvent,
+    LiveOrchestrator, LiveOrchestratorConfig, LlmCompletionRequest, PostCallSummarizer,
+    ProposalResolution, SummarizerConfig, DEFAULT_MCP_ENTRY_MAX_CHARS,
+};
+use mcp_host::{
+    redact_secret as redact_mcp_secret, McpConfigFile, McpConnector, McpPoolConfig,
+    McpServerConfig, McpServerPool, McpTransportConfig, RmcpConnector, MCP_CONFIG_FILE_NAME,
 };
 use sha2::{Digest, Sha256};
 use storage_export::{
@@ -28,29 +33,29 @@ use stt_engine::{
     SttSessionConfig, TranscriptionProvider,
 };
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::dto::{
-    AppSettingsDto, AudioDevicesDto, BootstrapStateDto, ExportMarkdownResultDto, LlmProfileDto,
-    LlmProviderKindDto, MeetingDetailDto, MeetingRecordDto, MeetingSearchHitDto, ModelStatusDto,
-    SaveAppSettingsInput, SessionSnapshotDto, StartMeetingRequest, UpsertWebhookInput,
-    WebhookEndpointDto, WebhookOutboxDto,
+    AppSettingsDto, AskAiTurnResponseDto, AudioDevicesDto, BootstrapStateDto,
+    ExportMarkdownResultDto, LlmProfileDto, LlmProviderKindDto, McpProposalResolutionDto,
+    McpServerDto, McpServerStateDto, McpServerTestResultDto, McpTransportInput, MeetingDetailDto,
+    MeetingRecordDto, MeetingSearchHitDto, ModelStatusDto, RunPreCallMcpToolInput,
+    SaveAppSettingsInput, SessionSnapshotDto, SetMcpToolPolicyInput, StartMeetingRequest,
+    UpsertMcpServerInput, UpsertWebhookInput, WebhookEndpointDto, WebhookOutboxDto,
 };
 use crate::error::AppError;
 use crate::events::{
-    AskAiTurnStateEvent, AudioMeterEvent, CoachingCardEvent, McpResultEvent, MetricsEvent,
-    ModelDownloadProgressEvent, SessionEventSink, SessionRuntimeEvent, SessionStateEvent,
-    TranscriptStreamEvent,
+    AskAiTurnStateEvent, AudioMeterEvent, CoachingCardEvent, McpProposalEvent, McpResultEvent,
+    MetricsEvent, ModelDownloadProgressEvent, SessionEventSink, SessionRuntimeEvent,
+    SessionStateEvent, TranscriptStreamEvent,
 };
 
 const MODEL_DOWNLOAD_TIMEOUT_SECS: u64 = 600;
-const MONOLOGUE_THRESHOLD_MS: u64 = 90_000;
-const MONOLOGUE_RESET_SILENCE_MS: u64 = 2_000;
-const OVERLAP_THRESHOLD_MS: u64 = 400;
-const WPM_WINDOW_MS: u64 = 60_000;
 const METER_SPEECH_RMS_THRESHOLD: f32 = 0.015;
+const LIVE_INGEST_CHANNEL_CAPACITY: usize = 64;
+const LIVE_EVENT_FLUSH_CHANNEL_CAPACITY: usize = 16;
 
 /// Filesystem root paths used by the desktop application for SQLite, models, WAVs, exports, and settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +115,12 @@ impl AppPaths {
     pub fn settings_path(&self) -> PathBuf {
         self.config_dir.join("settings.json")
     }
+
+    /// Returns the MCP servers JSON configuration path (`<config_dir>/mcp_servers.json`).
+    #[must_use]
+    pub fn mcp_servers_path(&self) -> PathBuf {
+        self.config_dir.join(MCP_CONFIG_FILE_NAME)
+    }
 }
 
 /// Factory abstraction creating [`TranscriptionProvider`] instances so tests can inject fakes.
@@ -139,13 +150,17 @@ struct ActiveCallState {
     started_at_ms: i64,
     paused: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
+    intel_stop_tx: watch::Sender<bool>,
     capture: Option<CaptureSessionHandle>,
     stt_provider: Arc<AsyncMutex<Box<dyn TranscriptionProvider>>>,
+    orchestrator: Arc<LiveOrchestrator>,
+    live_event_flush_tx: mpsc::Sender<oneshot::Sender<()>>,
     audio_task: Option<JoinHandle<()>>,
     meter_task: Option<JoinHandle<()>>,
+    metrics_task: Option<JoinHandle<()>>,
     transcript_task: Option<JoinHandle<()>>,
-    transcript_cache: Arc<Mutex<Vec<TranscriptEvent>>>,
-    metrics_tracker: Arc<Mutex<MetricsTracker>>,
+    intelligence_task: Option<JoinHandle<()>>,
+    live_event_task: Option<JoinHandle<()>>,
 }
 
 struct PreviewCaptureState {
@@ -158,16 +173,17 @@ struct SessionInner {
     state: SessionState,
     stt_mode: SttMode,
     language_mode: LanguageMode,
+    compact_mode: bool,
     fallback_notice: Option<String>,
     recovered_meetings: Vec<MeetingRecordDto>,
     metrics: MeetingMetrics,
     active: Option<ActiveCallState>,
     preview: Option<PreviewCaptureState>,
     last_completed_meeting_id: Option<String>,
-    pending_proposals: HashMap<String, McpToolProposal>,
+    staged_pre_call_invocations: Vec<McpInvocationRecord>,
 }
 
-/// Composition root coordinating audio capture, STT, SQLite/FTS5 storage, LLM summaries, and webhooks.
+/// Composition root coordinating audio capture, STT, SQLite/FTS5 storage, MCP host, live orchestrator, and webhooks.
 pub struct SessionManager {
     paths: AppPaths,
     repo: MeetingRepository,
@@ -175,6 +191,8 @@ pub struct SessionManager {
     audio_backend: Arc<dyn AudioCaptureBackend>,
     stt_factory: Arc<dyn SttProviderFactory>,
     llm_client: HybridLlmClient,
+    mcp_pool: Arc<McpServerPool>,
+    mcp_config: Mutex<McpConfigFile>,
     webhook_dispatcher: WebhookDispatcher,
     event_sink: Arc<dyn SessionEventSink>,
     settings: Mutex<AppSettingsDto>,
@@ -192,7 +210,7 @@ impl std::fmt::Debug for SessionManager {
 }
 
 impl SessionManager {
-    /// Initializes storage, loads settings, and runs startup crash recovery (`recording` -> `recovered`).
+    /// Initializes storage, loads settings and MCP servers, and runs startup crash recovery (`recording` -> `recovered`).
     ///
     /// # Errors
     ///
@@ -206,6 +224,30 @@ impl SessionManager {
         audio_backend: Arc<dyn AudioCaptureBackend>,
         stt_factory: Arc<dyn SttProviderFactory>,
         event_sink: Arc<dyn SessionEventSink>,
+    ) -> Result<Self, AppError> {
+        Self::initialize_with_mcp_connector(
+            paths,
+            secrets,
+            audio_backend,
+            stt_factory,
+            event_sink,
+            Arc::new(RmcpConnector),
+        )
+        .await
+    }
+
+    /// Initializes [`SessionManager`] with an explicit [`McpConnector`] (used for testing with mock MCP servers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Io`], [`AppError::Storage`], or [`AppError::Agent`] on initialization failure.
+    pub async fn initialize_with_mcp_connector(
+        paths: AppPaths,
+        secrets: Arc<dyn SecretStore>,
+        audio_backend: Arc<dyn AudioCaptureBackend>,
+        stt_factory: Arc<dyn SttProviderFactory>,
+        event_sink: Arc<dyn SessionEventSink>,
+        mcp_connector: Arc<dyn McpConnector>,
     ) -> Result<Self, AppError> {
         tokio::fs::create_dir_all(&paths.data_dir).await?;
         tokio::fs::create_dir_all(&paths.models_dir).await?;
@@ -223,6 +265,16 @@ impl SessionManager {
         let mut settings = load_or_default_settings(&paths).await;
         refresh_secret_flags(&mut settings, secrets.as_ref());
 
+        let mcp_path = paths.mcp_servers_path();
+        let mcp_config = tokio::task::spawn_blocking(move || McpConfigFile::load(&mcp_path))
+            .await
+            .map_err(|err| AppError::Internal(format!("load mcp config task failed: {err}")))?
+            .unwrap_or_default();
+        let mcp_pool = Arc::new(McpServerPool::with_connector(
+            McpPoolConfig::default(),
+            mcp_connector,
+        ));
+
         let initial_state = if recovered_meetings.is_empty() {
             SessionState::Idle
         } else {
@@ -233,13 +285,14 @@ impl SessionManager {
             state: initial_state,
             stt_mode: settings.stt_mode,
             language_mode: settings.language_mode,
+            compact_mode: false,
             fallback_notice: None,
             recovered_meetings,
             metrics: MeetingMetrics::default(),
             active: None,
             preview: None,
             last_completed_meeting_id: None,
-            pending_proposals: HashMap::new(),
+            staged_pre_call_invocations: Vec::new(),
         };
 
         Ok(Self {
@@ -249,6 +302,8 @@ impl SessionManager {
             audio_backend,
             stt_factory,
             llm_client,
+            mcp_pool,
+            mcp_config: Mutex::new(mcp_config),
             webhook_dispatcher,
             event_sink,
             settings: Mutex::new(settings),
@@ -266,11 +321,7 @@ impl SessionManager {
             None => (None, None),
         };
         let metrics = match &guard.active {
-            Some(active) => active
-                .metrics_tracker
-                .lock()
-                .map(|t| t.snapshot())
-                .unwrap_or_else(|_| guard.metrics.clone()),
+            Some(active) => active.orchestrator.metrics_snapshot(),
             None => guard.metrics.clone(),
         };
         SessionSnapshotDto {
@@ -279,13 +330,24 @@ impl SessionManager {
             active_title,
             stt_mode: guard.stt_mode,
             language_mode: guard.language_mode,
+            compact_mode: guard.compact_mode,
             fallback_notice: guard.fallback_notice.clone(),
             recovered_meetings: guard.recovered_meetings.clone(),
             metrics,
         }
     }
 
-    /// Returns full startup state for the frontend including recovered sessions, devices, models, and history.
+    /// Updates compact always-on-top mode state tracked inside [`SessionSnapshotDto`].
+    #[must_use]
+    pub fn set_compact_mode(&self, compact: bool) -> SessionSnapshotDto {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.compact_mode = compact;
+        }
+        self.session_snapshot()
+    }
+
+    /// Returns full startup state for the frontend including recovered sessions, devices, models, MCP servers, and history.
     ///
     /// # Errors
     ///
@@ -296,6 +358,7 @@ impl SessionManager {
         let audio_devices = self.list_audio_devices()?;
         let models = self.list_models();
         let webhooks = self.list_webhooks().await?;
+        let mcp_servers = self.list_mcp_servers().await?;
         let recent_meetings = self.list_meetings(50, 0).await?;
 
         Ok(BootstrapStateDto {
@@ -304,6 +367,7 @@ impl SessionManager {
             audio_devices,
             models,
             webhooks,
+            mcp_servers,
             recent_meetings,
         })
     }
@@ -635,26 +699,73 @@ impl SessionManager {
             ));
         };
 
+        // Best-effort hot-connect of enabled MCP servers before live routing starts.
+        self.connect_enabled_mcp_servers().await;
+
+        let staged_pre_call = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut guard.staged_pre_call_invocations)
+        };
+        for record in &staged_pre_call {
+            if let Err(err) = self.repo.save_mcp_invocation(&meeting_id, record).await {
+                eprintln!("failed to persist staged pre-call MCP invocation: {err}");
+            }
+        }
+
+        let fast_profile = settings_snapshot.fast_llm.to_live_profile();
+        let fast_api_key = self
+            .secrets
+            .get_secret(&fast_profile.secret_ref)?
+            .unwrap_or_default();
+        let mut orch_cfg = LiveOrchestratorConfig::new(fast_profile);
+        orch_cfg.pre_call_brief = req.pre_call_brief.clone();
+        let (orchestrator_raw, live_event_rx) = LiveOrchestrator::with_channel(
+            orch_cfg,
+            self.llm_client.clone(),
+            fast_api_key,
+            Arc::clone(&self.mcp_pool),
+        );
+        let orchestrator = Arc::new(orchestrator_raw);
+
         let paused = Arc::new(AtomicBool::new(false));
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (intel_stop_tx, intel_stop_rx) = watch::channel(false);
+        let (live_ingest_tx, live_ingest_rx) = mpsc::channel(LIVE_INGEST_CHANNEL_CAPACITY);
+        let (live_event_flush_tx, live_event_flush_rx) =
+            mpsc::channel(LIVE_EVENT_FLUSH_CHANNEL_CAPACITY);
         let stt_shared = Arc::new(AsyncMutex::new(stt_provider));
-        let transcript_cache = Arc::new(Mutex::new(Vec::new()));
-        let metrics_tracker = Arc::new(Mutex::new(MetricsTracker::default()));
 
+        let live_event_task = spawn_live_event_consumer(
+            meeting_id.clone(),
+            live_event_rx,
+            live_event_flush_rx,
+            self.repo.clone(),
+            Arc::clone(&self.event_sink),
+        );
         let audio_task = spawn_audio_forwarder(
             audio_rx,
             Arc::clone(&paused),
             stop_rx.clone(),
             Arc::clone(&stt_shared),
-            Arc::clone(&metrics_tracker),
+            Arc::clone(&orchestrator),
+        );
+        let metrics_task = spawn_metrics_ticker(
+            Arc::clone(&orchestrator),
+            stop_rx.clone(),
             Arc::clone(&self.event_sink),
         );
         let meter_task = spawn_meter_forwarder(meter_rx, stop_rx, Arc::clone(&self.event_sink));
         let transcript_task = spawn_transcript_collector(
             transcript_rx,
             self.repo.clone(),
-            Arc::clone(&transcript_cache),
-            Arc::clone(&metrics_tracker),
+            live_ingest_tx,
+            Arc::clone(&self.event_sink),
+        );
+        let intelligence_task = spawn_intelligence_worker(
+            live_ingest_rx,
+            intel_stop_rx,
+            Arc::clone(&orchestrator),
+            live_event_flush_tx.clone(),
             Arc::clone(&self.event_sink),
         );
 
@@ -665,20 +776,23 @@ impl SessionManager {
             guard.language_mode = language;
             guard.fallback_notice = fallback_notice;
             guard.metrics = MeetingMetrics::default();
-            guard.pending_proposals.clear();
             guard.active = Some(ActiveCallState {
                 meeting_id,
                 title,
                 started_at_ms,
                 paused,
                 stop_tx,
+                intel_stop_tx,
                 capture: Some(capture),
                 stt_provider: stt_shared,
+                orchestrator,
+                live_event_flush_tx,
                 audio_task: Some(audio_task),
                 meter_task: Some(meter_task),
+                metrics_task: Some(metrics_task),
                 transcript_task: Some(transcript_task),
-                transcript_cache,
-                metrics_tracker,
+                intelligence_task: Some(intelligence_task),
+                live_event_task: Some(live_event_task),
             });
         }
 
@@ -830,6 +944,9 @@ impl SessionManager {
         if let Some(task) = active.meter_task.take() {
             let _ = task.await;
         }
+        if let Some(task) = active.metrics_task.take() {
+            let _ = task.await;
+        }
 
         {
             let mut stt = active.stt_provider.lock().await;
@@ -838,19 +955,28 @@ impl SessionManager {
         if let Some(task) = active.transcript_task.take() {
             let _ = task.await;
         }
+        let _ = active.intel_stop_tx.send(true);
+        if let Some(task) = active.intelligence_task.take() {
+            let _ = task.await;
+        }
 
-        let metrics = active
-            .metrics_tracker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .snapshot();
+        let metrics = active.orchestrator.metrics_snapshot();
+        flush_live_events(&active.live_event_flush_tx).await;
+        let meeting_id = active.meeting_id.clone();
+        let started_at_ms = active.started_at_ms;
+        let live_event_task = active.live_event_task.take();
+        // Drop orchestrator & flush channel so live_event_task exits after draining all queued events.
+        drop(active);
+        if let Some(task) = live_event_task {
+            let _ = task.await;
+        }
+
         let ended_at = Utc::now().timestamp_millis();
-        let duration_ms =
-            u64::try_from(ended_at.saturating_sub(active.started_at_ms).max(0)).unwrap_or(0);
+        let duration_ms = u64::try_from(ended_at.saturating_sub(started_at_ms).max(0)).unwrap_or(0);
 
         self.repo
             .finalize_meeting(
-                &active.meeting_id,
+                &meeting_id,
                 SessionState::Finalizing,
                 ended_at,
                 duration_ms,
@@ -858,11 +984,11 @@ impl SessionManager {
             )
             .await?;
 
-        let summary_notice = self.try_summarize_and_save(&active.meeting_id).await;
+        let summary_notice = self.try_summarize_and_save(&meeting_id).await;
 
         self.repo
             .finalize_meeting(
-                &active.meeting_id,
+                &meeting_id,
                 SessionState::Completed,
                 ended_at,
                 duration_ms,
@@ -870,7 +996,7 @@ impl SessionManager {
             )
             .await?;
 
-        let detail_for_hooks = self.repo.get_meeting_detail(&active.meeting_id).await?;
+        let detail_for_hooks = self.repo.get_meeting_detail(&meeting_id).await?;
         let now_ms = Utc::now().timestamp_millis();
         let queued = self
             .repo
@@ -884,14 +1010,14 @@ impl SessionManager {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.state = SessionState::Completed;
             guard.metrics = metrics;
-            guard.last_completed_meeting_id = Some(active.meeting_id.clone());
+            guard.last_completed_meeting_id = Some(meeting_id.clone());
             if summary_notice.is_some() {
                 guard.fallback_notice = summary_notice;
             }
         }
         self.emit_session_state(&self.session_snapshot(), None);
 
-        self.get_meeting_detail(&active.meeting_id).await
+        self.get_meeting_detail(&meeting_id).await
     }
 
     /// Summarizes and completes a meeting that was recovered after an unexpected crash.
@@ -947,12 +1073,13 @@ impl SessionManager {
         self.get_meeting_detail(meeting_id).await
     }
 
-    /// Answers an ad-hoc question over the current or latest meeting transcript via the fast LLM profile.
+    /// Runs an interactive Ask AI turn with full MCP tool calling (and approval suspend/resume when live).
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::InvalidInput`] if `question` is blank, or [`AppError::Agent`] if LLM streaming fails.
-    pub async fn ask_ai_now(&self, question: &str) -> Result<CoachingCard, AppError> {
+    /// Returns [`AppError::InvalidInput`] if `question` is blank, or [`AppError::Agent`] / [`AppError::Mcp`]
+    /// if the LLM or MCP request fails.
+    pub async fn ask_ai_now(&self, question: &str) -> Result<AskAiTurnResponseDto, AppError> {
         let trimmed = question.trim();
         if trimmed.is_empty() {
             return Err(AppError::InvalidInput(
@@ -960,33 +1087,38 @@ impl SessionManager {
             ));
         }
 
-        let (meeting_id_opt, active_transcript) = {
+        let active_ctx = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            match &guard.active {
-                Some(active) => {
-                    let cache = active
-                        .transcript_cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
-                    (Some(active.meeting_id.clone()), cache)
-                }
-                None => (guard.last_completed_meeting_id.clone(), Vec::new()),
-            }
+            guard.active.as_ref().map(|active| {
+                (
+                    active.meeting_id.clone(),
+                    active.started_at_ms,
+                    Arc::clone(&active.orchestrator),
+                    active.live_event_flush_tx.clone(),
+                )
+            })
         };
 
-        let transcript = if active_transcript.is_empty() {
-            if let Some(id) = &meeting_id_opt {
-                self.repo
-                    .get_meeting_detail(id)
-                    .await
-                    .map(|d| d.transcript)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
+        if let Some((meeting_id, started_at_ms, orchestrator, flush_tx)) = active_ctx {
+            let now_ms = relative_now_ms(started_at_ms);
+            let outcome = orchestrator.ask_ai(trimmed, now_ms).await?;
+            flush_live_events(&flush_tx).await;
+            return Ok(scope_ask_ai_outcome(&meeting_id, outcome));
+        }
+
+        // Post-call / idle fallback over the latest completed meeting transcript.
+        let meeting_id_opt = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.last_completed_meeting_id.clone()
+        };
+        let transcript = if let Some(id) = &meeting_id_opt {
+            self.repo
+                .get_meeting_detail(id)
+                .await
+                .map(|d| d.transcript)
+                .unwrap_or_default()
         } else {
-            active_transcript
+            Vec::new()
         };
 
         let ask_id = Uuid::new_v4().to_string();
@@ -1072,87 +1204,545 @@ impl SessionManager {
         self.event_sink
             .emit(SessionRuntimeEvent::AskAiTurnState(AskAiTurnStateEvent {
                 meeting_id: meeting_label,
-                ask_id,
+                ask_id: ask_id.clone(),
                 state: AskAiTurnState::Completed,
             }));
 
-        Ok(card)
+        Ok(AskAiTurnResponseDto {
+            ask_id,
+            state: AskAiTurnState::Completed,
+            card: Some(card),
+            pending_proposal: None,
+            mcp_records: Vec::new(),
+        })
     }
 
-    /// Approves a pending MCP tool proposal and updates its persisted invocation audit record.
+    /// Approves a pending MCP tool proposal, executes the tool, persists the audit record, and resumes any paused Ask AI turn.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::InvalidInput`] if `proposal_id` is unknown, or [`AppError::Storage`] on DB error.
+    /// Returns [`AppError::NoActiveSession`], [`AppError::InvalidInput`], [`AppError::Agent`], or [`AppError::Mcp`] on failure.
     pub async fn approve_mcp_tool(
         &self,
         proposal_id: &str,
-    ) -> Result<McpInvocationRecord, AppError> {
-        self.resolve_mcp_proposal(proposal_id, McpInvocationStatus::Completed)
-            .await
+    ) -> Result<McpProposalResolutionDto, AppError> {
+        self.resolve_mcp_proposal(proposal_id, true).await
     }
 
-    /// Rejects a pending MCP tool proposal and updates its persisted invocation audit record.
+    /// Rejects a pending MCP tool proposal, persists the rejection record, and resumes any paused Ask AI turn without running the tool.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::InvalidInput`] if `proposal_id` is unknown, or [`AppError::Storage`] on DB error.
+    /// Returns [`AppError::NoActiveSession`], [`AppError::InvalidInput`], or [`AppError::Agent`] on failure.
     pub async fn reject_mcp_tool(
         &self,
         proposal_id: &str,
-    ) -> Result<McpInvocationRecord, AppError> {
-        self.resolve_mcp_proposal(proposal_id, McpInvocationStatus::Rejected)
-            .await
+    ) -> Result<McpProposalResolutionDto, AppError> {
+        self.resolve_mcp_proposal(proposal_id, false).await
     }
 
     async fn resolve_mcp_proposal(
         &self,
         proposal_id: &str,
-        status: McpInvocationStatus,
-    ) -> Result<McpInvocationRecord, AppError> {
-        let (proposal, meeting_id) = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let prop = guard.pending_proposals.remove(proposal_id).ok_or_else(|| {
-                AppError::InvalidInput(format!("unknown proposal `{proposal_id}`"))
-            })?;
-            let meeting_id = guard
-                .active
-                .as_ref()
-                .map(|a| a.meeting_id.clone())
-                .or_else(|| guard.last_completed_meeting_id.clone());
-            (prop, meeting_id)
+        approve: bool,
+    ) -> Result<McpProposalResolutionDto, AppError> {
+        let (meeting_id, started_at_ms, orchestrator, flush_tx) = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let active = guard.active.as_ref().ok_or(AppError::NoActiveSession)?;
+            (
+                active.meeting_id.clone(),
+                active.started_at_ms,
+                Arc::clone(&active.orchestrator),
+                active.live_event_flush_tx.clone(),
+            )
         };
 
-        let summary_text = match status {
-            McpInvocationStatus::Completed => Some(
-                "Da phe duyet; cong cu MCP thuc thi day du duoc kich hoat o Phase 3.".to_owned(),
-            ),
-            McpInvocationStatus::Rejected => Some("Nguoi dung da bo qua de xuat MCP.".to_owned()),
-            _ => None,
-        };
+        let local_proposal_id = unscope_id(&meeting_id, proposal_id);
+        let now_ms = relative_now_ms(started_at_ms);
+        let resolution = orchestrator
+            .resolve_proposal(local_proposal_id, approve, now_ms)
+            .await?;
+        flush_live_events(&flush_tx).await;
+        Ok(scope_proposal_resolution(&meeting_id, resolution))
+    }
 
-        let record = McpInvocationRecord {
-            id: proposal.id,
-            origin: proposal.origin,
-            parent_ask_id: proposal.parent_ask_id,
-            server_id: proposal.server_id,
-            tool_name: proposal.tool_name,
-            arguments_json: proposal.arguments_json,
-            status,
-            result_summary: summary_text,
-            raw_result_json: None,
-            duration_ms: 0,
-            created_at_ms: proposal.created_at_ms,
-        };
-
-        if let Some(id) = meeting_id {
-            self.repo.save_mcp_invocation(&id, &record).await?;
+    /// Lists configured MCP servers merged with live pool status, discovered tools, and `has_auth_token` flags.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns [`AppError`] only on unexpected runtime errors.
+    pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerDto>, AppError> {
+        let configs = self
+            .mcp_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .servers
+            .clone();
+        let mut out = Vec::with_capacity(configs.len());
+        for cfg in &configs {
+            out.push(self.build_mcp_server_dto(cfg).await);
         }
+        Ok(out)
+    }
+
+    /// Creates or updates an MCP server in `mcp_servers.json` and stores any Bearer token exclusively in [`SecretStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`], [`AppError::SecretStore`], or [`AppError::Mcp`] on validation or persistence failure.
+    pub async fn upsert_mcp_server(
+        &self,
+        input: UpsertMcpServerInput,
+    ) -> Result<Vec<McpServerDto>, AppError> {
+        let server_id = input.id.trim().to_owned();
+        if server_id.is_empty() {
+            return Err(AppError::InvalidInput(
+                "MCP server id must not be empty".to_owned(),
+            ));
+        }
+
+        let prev_ref = {
+            let cfg_file = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cfg_file
+                .server(&server_id)
+                .and_then(|s| s.auth_secret_ref().map(ToOwned::to_owned))
+        };
+
+        let raw_token_ref = input.auth_token.as_deref();
+        let transport = match input.transport {
+            McpTransportInput::Stdio { command, args, env } => {
+                McpTransportConfig::Stdio { command, args, env }
+            }
+            McpTransportInput::StreamableHttp {
+                url,
+                auth_secret_ref,
+            } => {
+                let trimmed_url = url.trim().to_owned();
+                mcp_host::validate_server_url(&trimmed_url)?;
+
+                let requested_ref = auth_secret_ref
+                    .map(|r| r.trim().to_owned())
+                    .filter(|r| !r.is_empty());
+
+                let final_ref = match raw_token_ref {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let key = requested_ref
+                            .or(prev_ref)
+                            .unwrap_or_else(|| format!("mcp-server-{server_id}-bearer"));
+                        self.secrets.set_secret(&key, raw.trim())?;
+                        Some(key)
+                    }
+                    Some(_) => {
+                        if let Some(key) = requested_ref.or(prev_ref) {
+                            self.secrets.delete_secret(&key)?;
+                        }
+                        None
+                    }
+                    None => {
+                        let candidate = requested_ref.or(prev_ref);
+                        match candidate {
+                            Some(key) if self.secrets.has_secret(&key).unwrap_or(false) => {
+                                Some(key)
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+
+                McpTransportConfig::StreamableHttp {
+                    url: trimmed_url,
+                    auth_secret_ref: final_ref,
+                }
+            }
+        };
+
+        let new_cfg = McpServerConfig {
+            id: server_id.clone(),
+            name: input.name.trim().to_owned(),
+            enabled: input.enabled,
+            default_tool_policy: input.default_tool_policy.map(Into::into),
+            tool_policies: input
+                .tool_policies
+                .into_iter()
+                .map(|(k, v)| (k, v.into()))
+                .collect(),
+            transport,
+        };
+        new_cfg.validate().map_err(|err| {
+            AppError::InvalidInput(redact_mcp_secret(&err.to_string(), raw_token_ref))
+        })?;
+
+        let updated_file = {
+            let mut cfg_file = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(existing) = cfg_file.servers.iter_mut().find(|s| s.id == server_id) {
+                *existing = new_cfg.clone();
+            } else {
+                cfg_file.servers.push(new_cfg.clone());
+            }
+            cfg_file.validate().map_err(|err| {
+                AppError::InvalidInput(redact_mcp_secret(&err.to_string(), raw_token_ref))
+            })?;
+            cfg_file
+        };
+
+        self.persist_mcp_config(&updated_file).await?;
+        {
+            let mut guard = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = updated_file;
+        }
+
+        if !new_cfg.enabled {
+            let _ = self.mcp_pool.disconnect_server(&server_id).await;
+        } else if self.mcp_pool.server_status(&server_id).await.is_some() {
+            let bearer = self.resolve_mcp_bearer(&new_cfg)?;
+            let _ = self.mcp_pool.connect_server(new_cfg, bearer).await;
+        }
+
+        self.list_mcp_servers().await
+    }
+
+    /// Deletes a configured MCP server, disconnects it from the pool, and clears any unused Bearer token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Mcp`] or [`AppError::SecretStore`] on persistence or cleanup failure.
+    pub async fn delete_mcp_server(&self, server_id: &str) -> Result<Vec<McpServerDto>, AppError> {
+        let (updated_file, removed_ref, still_referenced) = {
+            let mut cfg_file = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let removed_ref = cfg_file
+                .server(server_id)
+                .and_then(|s| s.auth_secret_ref().map(ToOwned::to_owned));
+            cfg_file.servers.retain(|s| s.id != server_id);
+            let still_referenced = removed_ref.as_deref().is_some_and(|key| {
+                cfg_file
+                    .servers
+                    .iter()
+                    .any(|s| s.auth_secret_ref() == Some(key))
+            });
+            (cfg_file, removed_ref, still_referenced)
+        };
+
+        self.persist_mcp_config(&updated_file).await?;
+        {
+            let mut guard = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = updated_file;
+        }
+        let _ = self.mcp_pool.disconnect_server(server_id).await;
+        if let Some(ref_key) = removed_ref {
+            if !still_referenced {
+                let _ = self.secrets.delete_secret(&ref_key);
+            }
+        }
+        self.list_mcp_servers().await
+    }
+
+    /// Tests connectivity to a configured MCP server, discovers tools, and returns a redacted test summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if `server_id` is unknown, or [`AppError::SecretStore`] if keyring access fails.
+    pub async fn test_mcp_server(
+        &self,
+        server_id: &str,
+    ) -> Result<McpServerTestResultDto, AppError> {
+        let cfg = {
+            let cfg_file = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cfg_file.server(server_id).cloned().ok_or_else(|| {
+                AppError::InvalidInput(format!("unknown MCP server `{server_id}`"))
+            })?
+        };
+        let bearer = self.resolve_mcp_bearer(&cfg)?;
+        let bearer_for_redact = bearer.clone();
+
+        match self.mcp_pool.connect_server(cfg, bearer).await {
+            Ok(tools) => {
+                let tool_count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
+                Ok(McpServerTestResultDto {
+                    server_id: server_id.to_owned(),
+                    ok: true,
+                    state: McpServerStateDto::Connected,
+                    tool_count,
+                    tools: tools.into_iter().map(Into::into).collect(),
+                    error: None,
+                })
+            }
+            Err(err) => {
+                let redacted = redact_mcp_secret(&err.to_string(), bearer_for_redact.as_deref());
+                let state = self
+                    .mcp_pool
+                    .server_status(server_id)
+                    .await
+                    .map(|s| s.state.into())
+                    .unwrap_or(McpServerStateDto::Failed);
+                Ok(McpServerTestResultDto {
+                    server_id: server_id.to_owned(),
+                    ok: false,
+                    state,
+                    tool_count: 0,
+                    tools: Vec::new(),
+                    error: Some(redacted),
+                })
+            }
+        }
+    }
+
+    /// Updates a single MCP tool's execution policy in `mcp_servers.json` and live inside [`McpServerPool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] if the server or tool name is invalid, or [`AppError::Mcp`] on save error.
+    pub async fn set_mcp_tool_policy(
+        &self,
+        input: SetMcpToolPolicyInput,
+    ) -> Result<McpServerDto, AppError> {
+        let tool_name = input.tool_name.trim().to_owned();
+        if tool_name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "MCP tool name must not be empty".to_owned(),
+            ));
+        }
+
+        let (updated_file, updated_server) = {
+            let mut cfg_file = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let server = cfg_file
+                .servers
+                .iter_mut()
+                .find(|s| s.id == input.server_id)
+                .ok_or_else(|| {
+                    AppError::InvalidInput(format!("unknown MCP server `{}`", input.server_id))
+                })?;
+            server.tool_policies.insert(tool_name, input.policy.into());
+            let server_clone = server.clone();
+            (cfg_file, server_clone)
+        };
+
+        self.persist_mcp_config(&updated_file).await?;
+        {
+            let mut guard = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = updated_file;
+        }
+
+        if self
+            .mcp_pool
+            .server_status(&updated_server.id)
+            .await
+            .is_some()
+        {
+            let _ = self
+                .mcp_pool
+                .set_tool_policies(
+                    &updated_server.id,
+                    updated_server.default_tool_policy,
+                    updated_server.tool_policies.clone(),
+                )
+                .await;
+        }
+
+        Ok(self.build_mcp_server_dto(&updated_server).await)
+    }
+
+    /// Executes an MCP tool manually during pre-call preparation (or live) and emits [`McpResultEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidInput`] for invalid JSON arguments or unknown server, or
+    /// [`AppError::Mcp`] / [`AppError::Agent`] if connecting or invoking the tool fails.
+    pub async fn run_pre_call_mcp_tool(
+        &self,
+        input: RunPreCallMcpToolInput,
+    ) -> Result<McpInvocationRecord, AppError> {
+        let trimmed_args = input.arguments_json.trim();
+        let arguments: serde_json::Value = if trimmed_args.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(trimmed_args).map_err(|err| {
+                AppError::InvalidInput(format!("arguments_json must be valid JSON: {err}"))
+            })?
+        };
+        if !arguments.is_object() {
+            return Err(AppError::InvalidInput(
+                "arguments_json must be a JSON object".to_owned(),
+            ));
+        }
+
+        self.ensure_mcp_server_connected(&input.server_id).await?;
+
+        let active_ctx = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active.as_ref().map(|active| {
+                (
+                    active.meeting_id.clone(),
+                    active.started_at_ms,
+                    Arc::clone(&active.orchestrator),
+                    active.live_event_flush_tx.clone(),
+                )
+            })
+        };
+
+        if let Some((meeting_id, started_at_ms, orchestrator, flush_tx)) = active_ctx {
+            let now_ms = relative_now_ms(started_at_ms);
+            let record = orchestrator
+                .run_pre_call_mcp_tool(&input.server_id, &input.tool_name, arguments, now_ms)
+                .await?;
+            flush_live_events(&flush_tx).await;
+            return Ok(scope_mcp_record(&meeting_id, record));
+        }
+
+        let canonical_args = canonicalize_json(&arguments);
+        let call_res = self
+            .mcp_pool
+            .call_tool(&input.server_id, &input.tool_name, arguments)
+            .await?;
+        let now_ms = u64::try_from(Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        let summary = truncate_utf8_chars(&call_res.summary_text, DEFAULT_MCP_ENTRY_MAX_CHARS);
+        let record = McpInvocationRecord {
+            id: format!("precall-{}", Uuid::new_v4()),
+            origin: McpInvocationOrigin::PreCall,
+            parent_ask_id: None,
+            server_id: input.server_id,
+            tool_name: input.tool_name,
+            arguments_json: canonical_args,
+            status: call_res.final_invocation_status(),
+            result_summary: Some(summary),
+            raw_result_json: Some(call_res.raw_json),
+            duration_ms: call_res.duration_ms,
+            created_at_ms: now_ms,
+        };
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.staged_pre_call_invocations.len() >= 32 {
+                guard.staged_pre_call_invocations.remove(0);
+            }
+            guard.staged_pre_call_invocations.push(record.clone());
+        }
+
         self.event_sink
             .emit(SessionRuntimeEvent::McpResult(McpResultEvent {
                 record: record.clone(),
             }));
+
         Ok(record)
+    }
+
+    async fn connect_enabled_mcp_servers(&self) {
+        let enabled_servers: Vec<McpServerConfig> = {
+            let cfg_file = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cfg_file
+                .servers
+                .iter()
+                .filter(|s| s.enabled)
+                .cloned()
+                .collect()
+        };
+
+        for cfg in enabled_servers {
+            let already_connected = self
+                .mcp_pool
+                .server_status(&cfg.id)
+                .await
+                .is_some_and(|st| st.state == mcp_host::McpServerState::Connected);
+            if already_connected {
+                continue;
+            }
+            let bearer = match self.resolve_mcp_bearer(&cfg) {
+                Ok(token) => token,
+                Err(err) => {
+                    eprintln!("MCP secret lookup failed for {}: {err}", cfg.id);
+                    continue;
+                }
+            };
+            if let Err(err) = self.mcp_pool.connect_server(cfg, bearer).await {
+                eprintln!("MCP server connect failed during startup: {err}");
+            }
+        }
+    }
+
+    async fn ensure_mcp_server_connected(&self, server_id: &str) -> Result<(), AppError> {
+        let cfg = {
+            let cfg_file = self
+                .mcp_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cfg_file.server(server_id).cloned().ok_or_else(|| {
+                AppError::InvalidInput(format!("unknown MCP server `{server_id}`"))
+            })?
+        };
+        if !cfg.enabled {
+            return Err(AppError::InvalidInput(format!(
+                "MCP server `{server_id}` is disabled"
+            )));
+        }
+        let connected = self
+            .mcp_pool
+            .server_status(server_id)
+            .await
+            .is_some_and(|s| s.state == mcp_host::McpServerState::Connected);
+        if !connected {
+            let bearer = self.resolve_mcp_bearer(&cfg)?;
+            self.mcp_pool.connect_server(cfg, bearer).await?;
+        }
+        Ok(())
+    }
+
+    fn resolve_mcp_bearer(&self, cfg: &McpServerConfig) -> Result<Option<String>, AppError> {
+        match cfg.auth_secret_ref() {
+            Some(ref_key) => Ok(self.secrets.get_secret(ref_key)?),
+            None => Ok(None),
+        }
+    }
+
+    async fn persist_mcp_config(&self, cfg_file: &McpConfigFile) -> Result<(), AppError> {
+        let path = self.paths.mcp_servers_path();
+        let cloned = cfg_file.clone();
+        tokio::task::spawn_blocking(move || cloned.save(&path))
+            .await
+            .map_err(|err| AppError::Internal(format!("save mcp config task failed: {err}")))??;
+        Ok(())
+    }
+
+    async fn build_mcp_server_dto(&self, cfg: &McpServerConfig) -> McpServerDto {
+        let has_auth_token = cfg
+            .auth_secret_ref()
+            .map(|r| self.secrets.has_secret(r).unwrap_or(false))
+            .unwrap_or(false);
+        let status = self.mcp_pool.server_status(&cfg.id).await;
+        let tools = self
+            .mcp_pool
+            .list_tools(Some(&cfg.id))
+            .await
+            .unwrap_or_default();
+        McpServerDto::from_config_and_runtime(cfg, has_auth_token, status.as_ref(), tools)
     }
 
     /// Loads full detail (transcript, insights, MCP records, summary, webhook outbox) for a meeting.
@@ -1395,8 +1985,17 @@ impl SessionManager {
             let mut guard = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
             *guard = next.clone();
         }
+        let fast_api_key = self
+            .secrets
+            .get_secret(&next.fast_llm.secret_ref)?
+            .unwrap_or_default();
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(active) = &guard.active {
+                active
+                    .orchestrator
+                    .update_fast_profile(next.fast_llm.to_live_profile(), fast_api_key);
+            }
             if !matches!(
                 guard.state,
                 SessionState::Recording | SessionState::Paused | SessionState::Finalizing
@@ -1642,11 +2241,9 @@ fn spawn_audio_forwarder(
     paused: Arc<AtomicBool>,
     mut stop_rx: watch::Receiver<bool>,
     stt_provider: Arc<AsyncMutex<Box<dyn TranscriptionProvider>>>,
-    metrics_tracker: Arc<Mutex<MetricsTracker>>,
-    event_sink: Arc<dyn SessionEventSink>,
+    orchestrator: Arc<LiveOrchestrator>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_metrics_emit = Instant::now();
         loop {
             let frame_opt = tokio::select! {
                 _ = stop_rx.changed() => {
@@ -1664,25 +2261,9 @@ fn spawn_audio_forwarder(
                 continue;
             }
 
-            let maybe_metrics = {
-                let mut tracker = metrics_tracker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let snapshot = tracker.record_audio_frame(
-                    frame.timestamp_ms,
-                    &frame.you_16khz,
-                    &frame.them_16khz,
-                );
-                if last_metrics_emit.elapsed() >= Duration::from_secs(1) {
-                    last_metrics_emit = Instant::now();
-                    Some(snapshot)
-                } else {
-                    None
-                }
-            };
-            if let Some(metrics) = maybe_metrics {
-                event_sink.emit(SessionRuntimeEvent::Metrics(MetricsEvent { metrics }));
-            }
+            let you_active = frame_rms(&frame.you_16khz) >= METER_SPEECH_RMS_THRESHOLD;
+            let them_active = frame_rms(&frame.them_16khz) >= METER_SPEECH_RMS_THRESHOLD;
+            let _ = orchestrator.record_vad_frame(frame.timestamp_ms, 10, you_active, them_active);
 
             {
                 let provider = stt_provider.lock().await;
@@ -1697,6 +2278,32 @@ fn spawn_audio_forwarder(
                     .await
                 {
                     eprintln!("push_audio(Them) error: {err}");
+                }
+            }
+        }
+    })
+}
+
+fn spawn_metrics_ticker(
+    orchestrator: Arc<LiveOrchestrator>,
+    mut stop_rx: watch::Receiver<bool>,
+    event_sink: Arc<dyn SessionEventSink>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate t=0 tick so first emission reflects real elapsed metrics.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let metrics = orchestrator.metrics_snapshot();
+                    event_sink.emit(SessionRuntimeEvent::Metrics(MetricsEvent { metrics }));
                 }
             }
         }
@@ -1732,8 +2339,7 @@ fn spawn_meter_forwarder(
 fn spawn_transcript_collector(
     mut transcript_rx: tokio::sync::mpsc::Receiver<TranscriptEvent>,
     repo: MeetingRepository,
-    transcript_cache: Arc<Mutex<Vec<TranscriptEvent>>>,
-    metrics_tracker: Arc<Mutex<MetricsTracker>>,
+    live_ingest_tx: mpsc::Sender<TranscriptEvent>,
     event_sink: Arc<dyn SessionEventSink>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1742,25 +2348,268 @@ fn spawn_transcript_collector(
                 if let Err(err) = repo.append_final_segment(&segment).await {
                     eprintln!("failed to persist finalized transcript segment: {err}");
                 }
-                {
-                    let mut cache = transcript_cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    cache.push(segment.clone());
-                }
-                let metrics = {
-                    let mut tracker = metrics_tracker
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    tracker.record_final_segment(&segment)
-                };
-                event_sink.emit(SessionRuntimeEvent::Metrics(MetricsEvent { metrics }));
+                // Bounded backpressure: drop live intelligence trigger only if overloaded or stopped.
+                let _ = live_ingest_tx.try_send(segment.clone());
             }
             event_sink.emit(SessionRuntimeEvent::Transcript(TranscriptStreamEvent {
                 segment,
             }));
         }
     })
+}
+
+fn spawn_intelligence_worker(
+    mut ingest_rx: mpsc::Receiver<TranscriptEvent>,
+    mut stop_rx: watch::Receiver<bool>,
+    orchestrator: Arc<LiveOrchestrator>,
+    flush_tx: mpsc::Sender<oneshot::Sender<()>>,
+    event_sink: Arc<dyn SessionEventSink>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let segment_opt = tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                maybe_seg = ingest_rx.recv() => maybe_seg,
+            };
+            let Some(segment) = segment_opt else {
+                break;
+            };
+
+            let ingest_res = tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = orchestrator.ingest_final_transcript(segment) => res,
+            };
+
+            match ingest_res {
+                Ok(outcome) => {
+                    flush_live_events(&flush_tx).await;
+                    event_sink.emit(SessionRuntimeEvent::Metrics(MetricsEvent {
+                        metrics: outcome.metrics,
+                    }));
+                }
+                Err(err) => {
+                    eprintln!("live orchestrator ingest error: {err}");
+                }
+            }
+        }
+    })
+}
+
+fn spawn_live_event_consumer(
+    meeting_id: String,
+    mut event_rx: mpsc::Receiver<LiveAgentEvent>,
+    mut flush_rx: mpsc::Receiver<oneshot::Sender<()>>,
+    repo: MeetingRepository,
+    event_sink: Arc<dyn SessionEventSink>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut active_ask_id = String::new();
+        loop {
+            tokio::select! {
+                biased;
+                maybe_event = event_rx.recv() => {
+                    match maybe_event {
+                        Some(ev) => {
+                            process_live_agent_event(
+                                &meeting_id,
+                                ev,
+                                &mut active_ask_id,
+                                &repo,
+                                event_sink.as_ref(),
+                            )
+                            .await;
+                        }
+                        None => break,
+                    }
+                }
+                maybe_ack = flush_rx.recv() => {
+                    let Some(ack) = maybe_ack else {
+                        continue;
+                    };
+                    while let Ok(ev) = event_rx.try_recv() {
+                        process_live_agent_event(
+                            &meeting_id,
+                            ev,
+                            &mut active_ask_id,
+                            &repo,
+                            event_sink.as_ref(),
+                        )
+                        .await;
+                    }
+                    let _ = ack.send(());
+                }
+            }
+        }
+        // Drain any trailing flush waiters once event_rx closes.
+        while let Ok(ack) = flush_rx.try_recv() {
+            let _ = ack.send(());
+        }
+    })
+}
+
+async fn process_live_agent_event(
+    meeting_id: &str,
+    event: LiveAgentEvent,
+    active_ask_id: &mut String,
+    repo: &MeetingRepository,
+    event_sink: &dyn SessionEventSink,
+) {
+    match event {
+        LiveAgentEvent::CoachingCard(card) => {
+            let scoped = scope_coaching_card(meeting_id, card);
+            if let Err(err) = repo.save_live_insight(meeting_id, &scoped).await {
+                eprintln!("failed to persist live coaching card: {err}");
+            }
+            event_sink.emit(SessionRuntimeEvent::CoachingCard(CoachingCardEvent {
+                card: scoped,
+            }));
+        }
+        LiveAgentEvent::McpProposal(proposal) => {
+            let scoped = scope_mcp_proposal(meeting_id, proposal);
+            if let Some(ask_id) = &scoped.parent_ask_id {
+                active_ask_id.clone_from(ask_id);
+            }
+            event_sink.emit(SessionRuntimeEvent::McpProposal(McpProposalEvent {
+                proposal: scoped,
+            }));
+        }
+        LiveAgentEvent::McpResult(record) => {
+            let scoped = scope_mcp_record(meeting_id, record);
+            if let Some(ask_id) = &scoped.parent_ask_id {
+                active_ask_id.clone_from(ask_id);
+            }
+            if let Err(err) = repo.save_mcp_invocation(meeting_id, &scoped).await {
+                eprintln!("failed to persist MCP invocation record: {err}");
+            }
+            event_sink.emit(SessionRuntimeEvent::McpResult(McpResultEvent {
+                record: scoped,
+            }));
+        }
+        LiveAgentEvent::AskAiState(state) => {
+            let scoped_state = scope_ask_ai_state(meeting_id, state);
+            if let AskAiTurnState::AwaitingToolApproval { ask_id, .. } = &scoped_state {
+                active_ask_id.clone_from(ask_id);
+            }
+            event_sink.emit(SessionRuntimeEvent::AskAiTurnState(AskAiTurnStateEvent {
+                meeting_id: meeting_id.to_owned(),
+                ask_id: active_ask_id.clone(),
+                state: scoped_state,
+            }));
+        }
+    }
+}
+
+async fn flush_live_events(flush_tx: &mpsc::Sender<oneshot::Sender<()>>) {
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if flush_tx.send(ack_tx).await.is_ok() {
+        let _ = ack_rx.await;
+    }
+}
+
+fn scope_id(meeting_id: &str, local_id: &str) -> String {
+    let prefix = format!("{meeting_id}:");
+    if local_id.starts_with(&prefix) {
+        local_id.to_owned()
+    } else {
+        format!("{meeting_id}:{local_id}")
+    }
+}
+
+fn unscope_id<'a>(meeting_id: &str, maybe_scoped: &'a str) -> &'a str {
+    maybe_scoped
+        .strip_prefix(meeting_id)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .unwrap_or(maybe_scoped)
+}
+
+fn scope_coaching_card(meeting_id: &str, mut card: CoachingCard) -> CoachingCard {
+    card.id = scope_id(meeting_id, &card.id);
+    card.source_mcp_invocation_ids = card
+        .source_mcp_invocation_ids
+        .into_iter()
+        .map(|id| scope_id(meeting_id, &id))
+        .collect();
+    card
+}
+
+fn scope_mcp_proposal(meeting_id: &str, mut proposal: McpToolProposal) -> McpToolProposal {
+    proposal.id = scope_id(meeting_id, &proposal.id);
+    proposal.parent_ask_id = proposal.parent_ask_id.map(|id| scope_id(meeting_id, &id));
+    proposal
+}
+
+fn scope_mcp_record(meeting_id: &str, mut record: McpInvocationRecord) -> McpInvocationRecord {
+    record.id = scope_id(meeting_id, &record.id);
+    record.parent_ask_id = record.parent_ask_id.map(|id| scope_id(meeting_id, &id));
+    record
+}
+
+fn scope_ask_ai_state(meeting_id: &str, state: AskAiTurnState) -> AskAiTurnState {
+    match state {
+        AskAiTurnState::AwaitingToolApproval {
+            ask_id,
+            pending_proposal_id,
+        } => AskAiTurnState::AwaitingToolApproval {
+            ask_id: scope_id(meeting_id, &ask_id),
+            pending_proposal_id: scope_id(meeting_id, &pending_proposal_id),
+        },
+        other => other,
+    }
+}
+
+fn scope_ask_ai_outcome(meeting_id: &str, outcome: AskAiTurnOutcome) -> AskAiTurnResponseDto {
+    AskAiTurnResponseDto {
+        ask_id: scope_id(meeting_id, &outcome.ask_id),
+        state: scope_ask_ai_state(meeting_id, outcome.state),
+        card: outcome.card.map(|c| scope_coaching_card(meeting_id, c)),
+        pending_proposal: outcome
+            .pending_proposal
+            .map(|p| scope_mcp_proposal(meeting_id, p)),
+        mcp_records: outcome
+            .mcp_records
+            .into_iter()
+            .map(|r| scope_mcp_record(meeting_id, r))
+            .collect(),
+    }
+}
+
+fn scope_proposal_resolution(
+    meeting_id: &str,
+    resolution: ProposalResolution,
+) -> McpProposalResolutionDto {
+    McpProposalResolutionDto {
+        record: scope_mcp_record(meeting_id, resolution.record),
+        resumed_ask_ai: resolution
+            .resumed_ask_ai
+            .map(|o| scope_ask_ai_outcome(meeting_id, o)),
+    }
+}
+
+fn relative_now_ms(started_at_ms: i64) -> u64 {
+    let elapsed = Utc::now()
+        .timestamp_millis()
+        .saturating_sub(started_at_ms)
+        .max(0);
+    u64::try_from(elapsed).unwrap_or(0)
+}
+
+fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
 }
 
 fn take_audio_rx(
@@ -1775,124 +2624,6 @@ fn take_meter_rx(
 ) -> Option<tokio::sync::mpsc::Receiver<core_types::AudioMeterReading>> {
     let (_, dummy_rx) = tokio::sync::mpsc::channel(1);
     Some(std::mem::replace(&mut capture.meter_rx, dummy_rx))
-}
-
-#[derive(Debug, Default)]
-struct MetricsTracker {
-    you_talk_ms: u64,
-    them_talk_ms: u64,
-    overlap_streak_ms: u64,
-    overlap_count: u32,
-    monologue_speaker: Option<SpeakerChannel>,
-    monologue_ms: u64,
-    silence_gap_ms: u64,
-    word_window: VecDeque<(SpeakerChannel, u64, u32)>,
-}
-
-impl MetricsTracker {
-    fn record_audio_frame(
-        &mut self,
-        _timestamp_ms: u64,
-        you_16khz: &[f32],
-        them_16khz: &[f32],
-    ) -> MeetingMetrics {
-        let you_active = frame_rms(you_16khz) >= METER_SPEECH_RMS_THRESHOLD;
-        let them_active = frame_rms(them_16khz) >= METER_SPEECH_RMS_THRESHOLD;
-
-        if you_active {
-            self.you_talk_ms = self.you_talk_ms.saturating_add(10);
-        }
-        if them_active {
-            self.them_talk_ms = self.them_talk_ms.saturating_add(10);
-        }
-
-        if you_active && them_active {
-            self.overlap_streak_ms = self.overlap_streak_ms.saturating_add(10);
-            if self.overlap_streak_ms == OVERLAP_THRESHOLD_MS {
-                self.overlap_count = self.overlap_count.saturating_add(1);
-            }
-        } else {
-            self.overlap_streak_ms = 0;
-        }
-
-        match (you_active, them_active) {
-            (true, false) => self.update_monologue(SpeakerChannel::You),
-            (false, true) => self.update_monologue(SpeakerChannel::Them),
-            (false, false) => {
-                self.silence_gap_ms = self.silence_gap_ms.saturating_add(10);
-                if self.silence_gap_ms >= MONOLOGUE_RESET_SILENCE_MS {
-                    self.monologue_speaker = None;
-                    self.monologue_ms = 0;
-                }
-            }
-            (true, true) => {
-                self.silence_gap_ms = 0;
-            }
-        }
-
-        self.snapshot()
-    }
-
-    fn update_monologue(&mut self, speaker: SpeakerChannel) {
-        self.silence_gap_ms = 0;
-        if self.monologue_speaker == Some(speaker) {
-            self.monologue_ms = self.monologue_ms.saturating_add(10);
-        } else {
-            self.monologue_speaker = Some(speaker);
-            self.monologue_ms = 10;
-        }
-    }
-
-    fn record_final_segment(&mut self, segment: &TranscriptEvent) -> MeetingMetrics {
-        let words = u32::try_from(segment.text.split_whitespace().count()).unwrap_or(u32::MAX);
-        if words > 0 {
-            self.word_window
-                .push_back((segment.channel, segment.end_ms, words));
-        }
-        let cutoff = segment.end_ms.saturating_sub(WPM_WINDOW_MS);
-        while let Some((_, ts, _)) = self.word_window.front() {
-            if *ts < cutoff {
-                self.word_window.pop_front();
-            } else {
-                break;
-            }
-        }
-        self.snapshot()
-    }
-
-    fn snapshot(&self) -> MeetingMetrics {
-        let total = self.you_talk_ms.saturating_add(self.them_talk_ms);
-        let you_ratio = if total == 0 {
-            0.0
-        } else {
-            (self.you_talk_ms as f64 / total as f64) as f32
-        };
-
-        let you_wpm: u32 = self
-            .word_window
-            .iter()
-            .filter(|(ch, _, _)| *ch == SpeakerChannel::You)
-            .map(|(_, _, w)| *w)
-            .sum();
-        let them_wpm: u32 = self
-            .word_window
-            .iter()
-            .filter(|(ch, _, _)| *ch == SpeakerChannel::Them)
-            .map(|(_, _, w)| *w)
-            .sum();
-
-        let current_monologue_secs = u32::try_from(self.monologue_ms / 1_000).unwrap_or(u32::MAX);
-        MeetingMetrics {
-            you_talk_ms: self.you_talk_ms,
-            them_talk_ms: self.them_talk_ms,
-            you_ratio,
-            you_wpm,
-            them_wpm,
-            overlap_count: self.overlap_count,
-            monologue_alert_active: self.monologue_ms >= MONOLOGUE_THRESHOLD_MS,
-            current_monologue_secs,
-        }
-    }
 }
 
 fn frame_rms(samples: &[f32]) -> f32 {

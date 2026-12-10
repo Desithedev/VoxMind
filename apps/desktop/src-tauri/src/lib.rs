@@ -20,9 +20,12 @@ use tauri_specta::{collect_commands, collect_events, Builder};
 
 #[doc(inline)]
 pub use dto::{
-    AppSettingsDto, AudioDevicesDto, BootstrapStateDto, ExportMarkdownResultDto, LlmProfileDto,
-    LlmProviderKindDto, MeetingDetailDto, MeetingRecordDto, MeetingSearchHitDto, ModelLicenseDto,
-    ModelStatusDto, SaveAppSettingsInput, SessionSnapshotDto, StartMeetingRequest,
+    AppSettingsDto, AskAiTurnResponseDto, AudioDevicesDto, BootstrapStateDto,
+    ExportMarkdownResultDto, LlmProfileDto, LlmProviderKindDto, McpProposalResolutionDto,
+    McpServerDto, McpServerStateDto, McpServerTestResultDto, McpToolDescriptorDto, McpTransportDto,
+    McpTransportInput, MeetingDetailDto, MeetingRecordDto, MeetingSearchHitDto, ModelLicenseDto,
+    ModelStatusDto, RunPreCallMcpToolInput, SaveAppSettingsInput, SessionSnapshotDto,
+    SetMcpToolPolicyInput, StartMeetingRequest, ToolPolicyDto, UpsertMcpServerInput,
     UpsertWebhookInput, WebhookDeliveryStatusDto, WebhookEndpointDto, WebhookOutboxDto,
 };
 #[doc(inline)]
@@ -56,6 +59,12 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             commands::ask_ai_now,
             commands::approve_mcp_tool,
             commands::reject_mcp_tool,
+            commands::list_mcp_servers,
+            commands::upsert_mcp_server,
+            commands::delete_mcp_server,
+            commands::test_mcp_server,
+            commands::set_mcp_tool_policy,
+            commands::run_pre_call_mcp_tool,
             commands::get_meeting_detail,
             commands::list_meetings,
             commands::search_meetings,

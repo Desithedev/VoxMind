@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { LanguageMode, SttMode, VietnameseLocalPipeline } from "../bindings";
+import { useIntelligenceStore } from "../stores/intelligenceStore";
 import { useSessionStore } from "../stores/sessionStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { formatDateTime, formatDurationMs, meterPercent } from "../utils/format";
@@ -22,10 +23,21 @@ export function PreCallView() {
   const setRoute = useSessionStore((s) => s.setRoute);
 
   const settings = useSettingsStore((s) => s.settings);
+  const mcpServers = useSettingsStore((s) => s.mcpServers);
+  const testingMcpServerId = useSettingsStore((s) => s.testingMcpServerId);
   const setActiveModelTab = useSettingsStore((s) => s.setActiveModelTab);
+  const testMcpServer = useSettingsStore((s) => s.testMcpServer);
+
+  const invocations = useIntelligenceStore((s) => s.invocations);
+  const runningPreCallMcp = useIntelligenceStore((s) => s.runningPreCallMcp);
+  const mcpError = useIntelligenceStore((s) => s.error);
+  const runPreCallMcpTool = useIntelligenceStore((s) => s.runPreCallMcpTool);
 
   const [title, setTitle] = useState("Cuộc họp mới");
   const [preCallBrief, setPreCallBrief] = useState("");
+  const [selectedMcpServerId, setSelectedMcpServerId] = useState("");
+  const [selectedMcpToolName, setSelectedMcpToolName] = useState("");
+  const [mcpArgsJson, setMcpArgsJson] = useState("{}");
   const [sttMode, setSttMode] = useState<SttMode>(settings?.stt_mode ?? "local");
   const [languageMode, setLanguageMode] = useState<LanguageMode>(
     settings?.language_mode ?? "vietnamese",
@@ -40,6 +52,14 @@ export function PreCallView() {
     settings?.selected_output_device_id ?? "",
   );
 
+  const enabledMcpServers = mcpServers.filter((srv) => srv.enabled);
+  const activeMcpServer =
+    enabledMcpServers.find((srv) => srv.id === selectedMcpServerId) ?? enabledMcpServers[0] ?? null;
+  const availableMcpTools = (activeMcpServer?.tools ?? []).filter(
+    (tool) => tool.effective_policy !== "disabled",
+  );
+  const preCallInvocations = invocations.filter((inv) => inv.origin === "pre_call");
+
   useEffect(() => {
     if (!settings) {
       return;
@@ -50,6 +70,40 @@ export function PreCallView() {
     setInputDeviceId(settings.selected_input_device_id ?? "");
     setOutputDeviceId(settings.selected_output_device_id ?? "");
   }, [settings]);
+
+  useEffect(() => {
+    if (!activeMcpServer) {
+      return;
+    }
+    if (selectedMcpServerId !== activeMcpServer.id) {
+      setSelectedMcpServerId(activeMcpServer.id);
+    }
+    if (
+      availableMcpTools.length > 0 &&
+      !availableMcpTools.some((t) => t.tool_name === selectedMcpToolName)
+    ) {
+      setSelectedMcpToolName(availableMcpTools[0].tool_name);
+    }
+  }, [activeMcpServer, availableMcpTools, selectedMcpServerId, selectedMcpToolName]);
+
+  const handleRunPreCallMcp = async () => {
+    if (!activeMcpServer) {
+      return;
+    }
+    const toolName = selectedMcpToolName.trim();
+    if (!toolName) {
+      return;
+    }
+    const record = await runPreCallMcpTool({
+      server_id: activeMcpServer.id,
+      tool_name: toolName,
+      arguments_json: mcpArgsJson.trim() || "{}",
+    });
+    if (record?.result_summary) {
+      const snippet = `[MCP ${record.server_id}/${record.tool_name}]: ${record.result_summary}`;
+      setPreCallBrief((prev) => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
+    }
+  };
 
   const recoveredMeetings = session?.recovered_meetings ?? [];
   const needsLicenseAccept =
@@ -157,6 +211,130 @@ export function PreCallView() {
               placeholder="Mục tiêu chính, đối tác tham gia, các điểm cần chốt hoặc cảnh giác..."
             />
           </label>
+
+          <div className="precall-mcp-panel" aria-label="Tra cứu MCP trước cuộc họp">
+            <div className="section-header">
+              <div>
+                <h3>Kéo ngữ cảnh từ MCP (Pre-Call)</h3>
+                <p className="muted-text">
+                  Truy vấn nhanh CRM, Notion hoặc GitHub qua MCP để nạp trực tiếp vào Pre-call Brief.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setRoute("settings")}
+              >
+                Cấu hình MCP
+              </button>
+            </div>
+
+            {enabledMcpServers.length === 0 ? (
+              <p className="muted-text">
+                Chưa có máy chủ MCP nào được bật. Thêm máy chủ MCP trong Cài đặt để kéo dữ liệu trước
+                cuộc gọi.
+              </p>
+            ) : (
+              <>
+                <div className="grid-three">
+                  <label className="field">
+                    <span>Máy chủ MCP</span>
+                    <select
+                      aria-label="Máy chủ MCP Pre-Call"
+                      value={activeMcpServer?.id ?? ""}
+                      onChange={(ev) => {
+                        setSelectedMcpServerId(ev.target.value);
+                        setSelectedMcpToolName("");
+                      }}
+                    >
+                      {enabledMcpServers.map((srv) => (
+                        <option key={srv.id} value={srv.id}>
+                          {srv.name} ({srv.id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="field">
+                    <span>Công cụ MCP</span>
+                    {availableMcpTools.length > 0 ? (
+                      <select
+                        aria-label="Công cụ MCP Pre-Call"
+                        value={selectedMcpToolName}
+                        onChange={(ev) => setSelectedMcpToolName(ev.target.value)}
+                      >
+                        {availableMcpTools.map((tool) => (
+                          <option key={tool.tool_name} value={tool.tool_name}>
+                            {tool.tool_name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        aria-label="Tên công cụ MCP Pre-Call"
+                        value={selectedMcpToolName}
+                        onChange={(ev) => setSelectedMcpToolName(ev.target.value)}
+                        placeholder="Ví dụ: lookup_account"
+                      />
+                    )}
+                  </label>
+
+                  <label className="field">
+                    <span>Tham số JSON</span>
+                    <input
+                      type="text"
+                      aria-label="Tham số JSON MCP Pre-Call"
+                      value={mcpArgsJson}
+                      onChange={(ev) => setMcpArgsJson(ev.target.value)}
+                      placeholder='{"query":"Acme"}'
+                    />
+                  </label>
+                </div>
+
+                {mcpError && <div className="inline-alert">{mcpError}</div>}
+
+                <div className="form-actions">
+                  {activeMcpServer && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={testingMcpServerId === activeMcpServer.id}
+                      onClick={() => void testMcpServer(activeMcpServer.id)}
+                    >
+                      {testingMcpServerId === activeMcpServer.id
+                        ? "Đang tải công cụ..."
+                        : "Tải danh sách công cụ"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={runningPreCallMcp || !activeMcpServer || !selectedMcpToolName.trim()}
+                    onClick={() => void handleRunPreCallMcp()}
+                  >
+                    {runningPreCallMcp ? "Đang truy vấn MCP..." : "Chạy MCP & nạp vào Brief"}
+                  </button>
+                </div>
+
+                {preCallInvocations.length > 0 && (
+                  <div className="mcp-result-list">
+                    {preCallInvocations.slice(-3).map((inv) => (
+                      <div key={inv.id} className="mcp-result-card">
+                        <div className="meta-line">
+                          <strong>
+                            {inv.server_id}/{inv.tool_name}
+                          </strong>
+                          <span className="pill pill-ok">{inv.status}</span>
+                        </div>
+                        {inv.result_summary && <span>{inv.result_summary}</span>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
 
           <div className="grid-three">
             <label className="field">

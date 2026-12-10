@@ -4,12 +4,40 @@ import type {
   CloudSttProviderKind,
   LanguageMode,
   LlmProviderKindDto,
+  McpServerDto,
   SttMode,
+  ToolPolicyDto,
   VietnameseLocalPipeline,
 } from "../bindings";
 import { useSessionStore } from "../stores/sessionStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { formatBytes } from "../utils/format";
+import { formatBytes, mcpServerStateLabel, toolPolicyLabel } from "../utils/format";
+
+function parseArgsText(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function parseEnvText(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      const key = trimmed.slice(0, eq).trim();
+      const val = trimmed.slice(eq + 1).trim();
+      if (key) {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
 
 export function SettingsView() {
   const audioDevices = useSessionStore((s) => s.audioDevices);
@@ -17,6 +45,9 @@ export function SettingsView() {
   const settings = useSettingsStore((s) => s.settings);
   const models = useSettingsStore((s) => s.models);
   const webhooks = useSettingsStore((s) => s.webhooks);
+  const mcpServers = useSettingsStore((s) => s.mcpServers);
+  const mcpTestResults = useSettingsStore((s) => s.mcpTestResults);
+  const testingMcpServerId = useSettingsStore((s) => s.testingMcpServerId);
   const downloadProgress = useSettingsStore((s) => s.downloadProgress);
   const activeModelTab = useSettingsStore((s) => s.activeModelTab);
   const downloadingModelId = useSettingsStore((s) => s.downloadingModelId);
@@ -29,6 +60,10 @@ export function SettingsView() {
   const downloadModel = useSettingsStore((s) => s.downloadModel);
   const upsertWebhook = useSettingsStore((s) => s.upsertWebhook);
   const deleteWebhook = useSettingsStore((s) => s.deleteWebhook);
+  const upsertMcpServer = useSettingsStore((s) => s.upsertMcpServer);
+  const deleteMcpServer = useSettingsStore((s) => s.deleteMcpServer);
+  const testMcpServer = useSettingsStore((s) => s.testMcpServer);
+  const setMcpToolPolicy = useSettingsStore((s) => s.setMcpToolPolicy);
 
   const [draft, setDraft] = useState<AppSettingsDto | null>(settings);
   // Transient write-only API key inputs kept locally and cleared right after IPC save.
@@ -45,6 +80,130 @@ export function SettingsView() {
   const [whUrl, setWhUrl] = useState("");
   const [whSecret, setWhSecret] = useState("");
   const [whAutoSend, setWhAutoSend] = useState(true);
+
+  // MCP server editor state (Bearer token is write-only and never echoed back from backend).
+  const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
+  const [editingMcpHasToken, setEditingMcpHasToken] = useState(false);
+  const [mcpId, setMcpId] = useState("");
+  const [mcpName, setMcpName] = useState("");
+  const [mcpEnabled, setMcpEnabled] = useState(true);
+  const [mcpTransportKind, setMcpTransportKind] = useState<"stdio" | "streamable_http">("stdio");
+  const [mcpDefaultPolicy, setMcpDefaultPolicy] = useState<"" | ToolPolicyDto>("");
+  const [mcpCommand, setMcpCommand] = useState("");
+  const [mcpArgsText, setMcpArgsText] = useState("");
+  const [mcpEnvText, setMcpEnvText] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpSecretRef, setMcpSecretRef] = useState("");
+  const [mcpBearerToken, setMcpBearerToken] = useState("");
+  const [clearMcpBearer, setClearMcpBearer] = useState(false);
+  const [editingMcpToolPolicies, setEditingMcpToolPolicies] = useState<
+    Record<string, ToolPolicyDto>
+  >({});
+
+  const resetMcpForm = () => {
+    setEditingMcpId(null);
+    setEditingMcpHasToken(false);
+    setMcpId("");
+    setMcpName("");
+    setMcpEnabled(true);
+    setMcpTransportKind("stdio");
+    setMcpDefaultPolicy("");
+    setMcpCommand("");
+    setMcpArgsText("");
+    setMcpEnvText("");
+    setMcpUrl("");
+    setMcpSecretRef("");
+    setMcpBearerToken("");
+    setClearMcpBearer(false);
+    setEditingMcpToolPolicies({});
+  };
+
+  const handleEditMcpServer = (server: McpServerDto) => {
+    setEditingMcpId(server.id);
+    setEditingMcpHasToken(server.has_auth_token);
+    setMcpId(server.id);
+    setMcpName(server.name);
+    setMcpEnabled(server.enabled);
+    setMcpDefaultPolicy(server.default_tool_policy ?? "");
+    const policyMap: Record<string, ToolPolicyDto> = {};
+    for (const [k, v] of Object.entries(server.tool_policies)) {
+      if (v) {
+        policyMap[k] = v;
+      }
+    }
+    setEditingMcpToolPolicies(policyMap);
+    setMcpBearerToken("");
+    setClearMcpBearer(false);
+    if (server.transport.type === "stdio") {
+      setMcpTransportKind("stdio");
+      setMcpCommand(server.transport.command);
+      setMcpArgsText(server.transport.args.join("\n"));
+      setMcpEnvText(
+        Object.entries(server.transport.env)
+          .filter((entry): entry is [string, string] => typeof entry[1] === "string")
+          .map(([k, v]) => `${k}=${v}`)
+          .join("\n"),
+      );
+      setMcpUrl("");
+      setMcpSecretRef("");
+    } else {
+      setMcpTransportKind("streamable_http");
+      setMcpUrl(server.transport.url);
+      setMcpSecretRef(server.transport.auth_secret_ref ?? "");
+      setMcpCommand("");
+      setMcpArgsText("");
+      setMcpEnvText("");
+    }
+  };
+
+  const handleSaveMcpServer = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    setSavedNotice(null);
+    const derivedId =
+      mcpId.trim() ||
+      mcpName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+    if (!derivedId) {
+      return;
+    }
+    const transport =
+      mcpTransportKind === "stdio"
+        ? {
+            type: "stdio" as const,
+            command: mcpCommand.trim(),
+            args: parseArgsText(mcpArgsText),
+            env: parseEnvText(mcpEnvText),
+          }
+        : {
+            type: "streamable_http" as const,
+            url: mcpUrl.trim(),
+            auth_secret_ref: mcpSecretRef.trim() || null,
+          };
+
+    const result = await upsertMcpServer({
+      id: derivedId,
+      name: mcpName.trim() || derivedId,
+      enabled: mcpEnabled,
+      default_tool_policy: mcpDefaultPolicy || null,
+      tool_policies: editingMcpToolPolicies,
+      transport,
+      auth_token:
+        mcpTransportKind === "streamable_http"
+          ? clearMcpBearer
+            ? ""
+            : mcpBearerToken.trim() || null
+          : null,
+    });
+    if (result) {
+      resetMcpForm();
+      setSavedNotice(
+        "Đã lưu máy chủ MCP vào mcp_servers.json (Bearer token được bảo vệ trong OS Credential Manager).",
+      );
+    }
+  };
 
   useEffect(() => {
     if (settings) {
@@ -619,6 +778,353 @@ export function SettingsView() {
             );
           })}
         </div>
+      </section>
+
+      <section className="card" aria-label="Cấu hình Máy chủ MCP">
+        <div className="section-header">
+          <div>
+            <h3>Máy chủ MCP (stdio &amp; Streamable HTTP)</h3>
+            <p className="muted-text">
+              Kết nối công cụ nội bộ (CRM, Notion, GitHub, Obsidian) qua SDK chính thức rmcp.
+              Bearer token chỉ lưu trong OS Credential Manager và mặc định an toàn RequireApproval.
+            </p>
+          </div>
+        </div>
+
+        {mcpServers.length > 0 && (
+          <div className="outbox-list">
+            {mcpServers.map((srv) => {
+              const testResult = mcpTestResults[srv.id];
+              const toolNames = new Set(srv.tools.map((t) => t.tool_name));
+              const extraPolicyEntries = Object.entries(srv.tool_policies).filter(
+                ([name, pol]) => !toolNames.has(name) && Boolean(pol),
+              );
+
+              return (
+                <article key={srv.id} className="subcard mcp-server-card">
+                  <div className="section-header">
+                    <div>
+                      <div className="meta-line">
+                        <strong>{srv.name}</strong>
+                        <span className="pill">{srv.id}</span>
+                        <span className="pill">
+                          {srv.transport.type === "stdio" ? "stdio" : "Streamable HTTP"}
+                        </span>
+                        <span
+                          className={`pill ${
+                            srv.state === "connected"
+                              ? "pill-ok"
+                              : srv.state === "failed" || srv.state === "crashed"
+                                ? "pill-warn"
+                                : ""
+                          }`}
+                        >
+                          {mcpServerStateLabel(srv.state)}
+                        </span>
+                        {!srv.enabled && <span className="pill pill-warn">Đang tắt</span>}
+                        {srv.transport.type === "streamable_http" && (
+                          <span className="pill">
+                            {srv.has_auth_token
+                              ? "Bearer Token trong Keyring"
+                              : "Không dùng Bearer Token"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="muted-text">
+                        {srv.transport.type === "stdio"
+                          ? `${srv.transport.command} ${srv.transport.args.join(" ")}`.trim()
+                          : srv.transport.url}
+                      </div>
+                    </div>
+
+                    <div className="post-actions">
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={testingMcpServerId === srv.id || !srv.enabled}
+                        onClick={() => void testMcpServer(srv.id)}
+                      >
+                        {testingMcpServerId === srv.id ? "Đang kiểm tra..." : "Kiểm tra kết nối"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => handleEditMcpServer(srv)}
+                      >
+                        Sửa
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={saving}
+                        onClick={() => void deleteMcpServer(srv.id)}
+                      >
+                        Xóa
+                      </button>
+                    </div>
+                  </div>
+
+                  {testResult && (
+                    <div
+                      className={testResult.ok ? "notice-banner" : "inline-alert"}
+                      role="status"
+                    >
+                      {testResult.ok
+                        ? `Kết nối thành công: phát hiện ${testResult.tool_count} công cụ.`
+                        : `Kiểm tra thất bại: ${testResult.error ?? "Không thể kết nối"}`}
+                    </div>
+                  )}
+                  {!testResult && srv.last_error && (
+                    <p className="error-note">Lỗi gần nhất: {srv.last_error}</p>
+                  )}
+
+                  {(srv.tools.length > 0 || extraPolicyEntries.length > 0) && (
+                    <div className="mcp-tool-list" aria-label={`Công cụ của ${srv.name}`}>
+                      {srv.tools.map((tool) => (
+                        <div key={tool.tool_name} className="mcp-tool-row">
+                          <div>
+                            <div className="meta-line">
+                              <strong>{tool.tool_name}</strong>
+                              <span className="pill">
+                                {tool.read_only_hint === true
+                                  ? "readOnlyHint: true"
+                                  : tool.read_only_hint === false
+                                    ? "mutating"
+                                    : "readOnlyHint: unknown"}
+                              </span>
+                            </div>
+                            {tool.description && (
+                              <div className="muted-text">{tool.description}</div>
+                            )}
+                          </div>
+                          <select
+                            aria-label={`Chính sách cho ${srv.id}/${tool.tool_name}`}
+                            value={tool.effective_policy}
+                            disabled={saving}
+                            onChange={(ev) =>
+                              void setMcpToolPolicy({
+                                server_id: srv.id,
+                                tool_name: tool.tool_name,
+                                policy: ev.target.value as ToolPolicyDto,
+                              })
+                            }
+                          >
+                            <option value="auto_read_only">
+                              {toolPolicyLabel("auto_read_only")}
+                            </option>
+                            <option value="require_approval">
+                              {toolPolicyLabel("require_approval")}
+                            </option>
+                            <option value="disabled">{toolPolicyLabel("disabled")}</option>
+                          </select>
+                        </div>
+                      ))}
+
+                      {extraPolicyEntries.map(([toolName, policy]) => (
+                        <div key={toolName} className="mcp-tool-row">
+                          <strong>{toolName}</strong>
+                          <select
+                            aria-label={`Chính sách cho ${srv.id}/${toolName}`}
+                            value={policy ?? "require_approval"}
+                            disabled={saving}
+                            onChange={(ev) =>
+                              void setMcpToolPolicy({
+                                server_id: srv.id,
+                                tool_name: toolName,
+                                policy: ev.target.value as ToolPolicyDto,
+                              })
+                            }
+                          >
+                            <option value="auto_read_only">
+                              {toolPolicyLabel("auto_read_only")}
+                            </option>
+                            <option value="require_approval">
+                              {toolPolicyLabel("require_approval")}
+                            </option>
+                            <option value="disabled">{toolPolicyLabel("disabled")}</option>
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        <form className="webhook-form" onSubmit={(ev) => void handleSaveMcpServer(ev)}>
+          <div className="section-header">
+            <h4>{editingMcpId ? `Chỉnh sửa máy chủ MCP: ${editingMcpId}` : "Thêm máy chủ MCP mới"}</h4>
+            {editingMcpId && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={resetMcpForm}
+              >
+                Hủy sửa
+              </button>
+            )}
+          </div>
+
+          <div className="grid-three">
+            <label className="field">
+              <span>Server ID</span>
+              <input
+                type="text"
+                aria-label="MCP Server ID"
+                value={mcpId}
+                disabled={Boolean(editingMcpId)}
+                onChange={(ev) => setMcpId(ev.target.value)}
+                placeholder="crm"
+              />
+            </label>
+            <label className="field">
+              <span>Tên hiển thị</span>
+              <input
+                type="text"
+                aria-label="MCP Server Name"
+                required
+                value={mcpName}
+                onChange={(ev) => setMcpName(ev.target.value)}
+                placeholder="CRM Nội bộ"
+              />
+            </label>
+            <label className="field">
+              <span>Loại kết nối (Transport)</span>
+              <select
+                aria-label="MCP Transport Type"
+                value={mcpTransportKind}
+                onChange={(ev) =>
+                  setMcpTransportKind(ev.target.value as "stdio" | "streamable_http")
+                }
+              >
+                <option value="stdio">Local stdio (tiến trình con)</option>
+                <option value="streamable_http">Remote Streamable HTTP</option>
+              </select>
+            </label>
+          </div>
+
+          {mcpTransportKind === "stdio" ? (
+            <div className="grid-three">
+              <label className="field">
+                <span>Lệnh thực thi (Command)</span>
+                <input
+                  type="text"
+                  aria-label="MCP Stdio Command"
+                  required
+                  value={mcpCommand}
+                  onChange={(ev) => setMcpCommand(ev.target.value)}
+                  placeholder="npx"
+                />
+              </label>
+              <label className="field">
+                <span>Tham số (mỗi dòng 1 đối số)</span>
+                <textarea
+                  rows={2}
+                  aria-label="MCP Stdio Args"
+                  value={mcpArgsText}
+                  onChange={(ev) => setMcpArgsText(ev.target.value)}
+                  placeholder={"-y\n@modelcontextprotocol/server-memory"}
+                />
+              </label>
+              <label className="field">
+                <span>Biến môi trường (KEY=VALUE)</span>
+                <textarea
+                  rows={2}
+                  aria-label="MCP Stdio Env"
+                  value={mcpEnvText}
+                  onChange={(ev) => setMcpEnvText(ev.target.value)}
+                  placeholder="WORKSPACE_DIR=C:/docs"
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="grid-three">
+              <label className="field">
+                <span>Endpoint URL (HTTP/HTTPS)</span>
+                <input
+                  type="url"
+                  aria-label="MCP HTTP URL"
+                  required
+                  value={mcpUrl}
+                  onChange={(ev) => setMcpUrl(ev.target.value)}
+                  placeholder="https://mcp.example.com/v1"
+                />
+              </label>
+              <label className="field">
+                <span>Keyring Secret Ref (tùy chọn)</span>
+                <input
+                  type="text"
+                  aria-label="MCP Secret Ref"
+                  value={mcpSecretRef}
+                  onChange={(ev) => setMcpSecretRef(ev.target.value)}
+                  placeholder="mcp-server-crm-bearer"
+                />
+              </label>
+              <div className="field">
+                <span>Bearer Token (Write-only, lưu vào Keyring)</span>
+                <div className="secret-row">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    aria-label="MCP Bearer Token"
+                    value={mcpBearerToken}
+                    onChange={(ev) => {
+                      setMcpBearerToken(ev.target.value);
+                      setClearMcpBearer(false);
+                    }}
+                    placeholder="Nhập Bearer token (không bao giờ hiển thị lại)"
+                  />
+                  {editingMcpHasToken && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setClearMcpBearer(!clearMcpBearer);
+                        setMcpBearerToken("");
+                      }}
+                    >
+                      {clearMcpBearer ? "Hủy xóa" : "Xóa token"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="grid-two-wide">
+            <label className="field">
+              <span>Chính sách công cụ mặc định</span>
+              <select
+                aria-label="MCP Default Tool Policy"
+                value={mcpDefaultPolicy}
+                onChange={(ev) =>
+                  setMcpDefaultPolicy(ev.target.value as "" | ToolPolicyDto)
+                }
+              >
+                <option value="">Theo readOnlyHint (Mặc định an toàn RequireApproval)</option>
+                <option value="require_approval">{toolPolicyLabel("require_approval")}</option>
+                <option value="auto_read_only">{toolPolicyLabel("auto_read_only")}</option>
+                <option value="disabled">{toolPolicyLabel("disabled")}</option>
+              </select>
+            </label>
+
+            <div className="webhook-actions">
+              <label className="check-item">
+                <input
+                  type="checkbox"
+                  checked={mcpEnabled}
+                  onChange={(ev) => setMcpEnabled(ev.target.checked)}
+                />
+                <span>Kích hoạt máy chủ MCP này</span>
+              </label>
+              <button type="submit" className="btn btn-primary" disabled={saving}>
+                {editingMcpId ? "Cập nhật MCP Server" : "Thêm MCP Server"}
+              </button>
+            </div>
+          </div>
+        </form>
       </section>
 
       <section className="card">

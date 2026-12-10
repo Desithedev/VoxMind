@@ -1,4 +1,11 @@
-import type { AudioMeterReading, SessionState, SpeakerChannel } from "../bindings";
+import type {
+  AudioMeterReading,
+  McpInvocationOrigin,
+  McpServerStateDto,
+  SessionState,
+  SpeakerChannel,
+  ToolPolicyDto,
+} from "../bindings";
 
 /** Formats elapsed or relative milliseconds into `MM:SS` or `HH:MM:SS`. */
 export function formatDurationMs(ms: number): string {
@@ -73,5 +80,43 @@ export function sessionStateLabel(state: SessionState | undefined): string {
       return "Lỗi phiên";
     default:
       return "Đang tải";
+  }
+}
+
+/** Returns a concise label for MCP invocation origin. */
+export function mcpOriginLabel(origin: McpInvocationOrigin): string {
+  switch (origin) {
+    case "auto_live":
+      return "Tự động (Auto)";
+    case "ask_ai":
+      return "Hỏi AI (Ask AI)";
+    case "pre_call":
+      return "Trước cuộc gọi";
+  }
+}
+
+/** Returns a readable Vietnamese label for MCP tool execution policies. */
+export function toolPolicyLabel(policy: ToolPolicyDto): string {
+  switch (policy) {
+    case "auto_read_only":
+      return "Tự chạy (Chỉ đọc)";
+    case "require_approval":
+      return "Cần duyệt 1 chạm";
+    case "disabled":
+      return "Tắt công cụ";
+  }
+}
+
+/** Returns a readable Vietnamese label for MCP server runtime connection state. */
+export function mcpServerStateLabel(state: McpServerStateDto): string {
+  switch (state) {
+    case "connected":
+      return "Đã kết nối";
+    case "crashed":
+      return "Mất kết nối (tự nối lại)";
+    case "failed":
+      return "Lỗi kết nối";
+    case "disconnected":
+      return "Chưa kết nối";
   }
 }

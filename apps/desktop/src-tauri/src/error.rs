@@ -42,6 +42,10 @@ pub enum AppError {
     #[error("live agent error: {0}")]
     Agent(String),
 
+    /// MCP host configuration, connection, policy, or tool execution error (tokens redacted).
+    #[error("mcp host error: {0}")]
+    Mcp(String),
+
     /// OS credential manager (`SecretStore`) read/write error.
     #[error("secret store error: {0}")]
     SecretStore(String),
@@ -82,7 +86,24 @@ impl From<storage_export::StorageError> for AppError {
 
 impl From<live_agent::AgentError> for AppError {
     fn from(err: live_agent::AgentError) -> Self {
-        Self::Agent(err.to_string())
+        match err {
+            live_agent::AgentError::ProposalNotFound(id) => {
+                Self::InvalidInput(format!("unknown proposal `{id}`"))
+            }
+            live_agent::AgentError::Mcp(msg) => Self::Mcp(msg),
+            other => Self::Agent(other.to_string()),
+        }
+    }
+}
+
+impl From<mcp_host::McpError> for AppError {
+    fn from(err: mcp_host::McpError) -> Self {
+        match err {
+            mcp_host::McpError::InvalidConfig(msg) | mcp_host::McpError::InvalidUrl(msg) => {
+                Self::InvalidInput(msg)
+            }
+            other => Self::Mcp(other.to_string()),
+        }
     }
 }
 

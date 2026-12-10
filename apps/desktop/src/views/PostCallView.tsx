@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ActionItem, KeyPointItem, SpeakerChannel, SummaryDocument } from "../bindings";
 import { useSessionStore } from "../stores/sessionStore";
-import { formatDateTime, formatDurationMs, speakerLabel } from "../utils/format";
+import { formatDateTime, formatDurationMs, mcpOriginLabel, speakerLabel } from "../utils/format";
 
 function emptySummary(): SummaryDocument {
   return {
@@ -58,8 +58,15 @@ export function PostCallView() {
     );
   }
 
-  const { meeting, transcript, outbox_items: outboxItems } = detail;
+  const {
+    meeting,
+    transcript,
+    live_insights: liveInsights,
+    mcp_invocations: mcpInvocations,
+    outbox_items: outboxItems,
+  } = detail;
   const metrics = meeting.metrics;
+  const invocationById = new Map(mcpInvocations.map((inv) => [inv.id, inv]));
 
   const handleSaveSummary = async () => {
     const saved = await updateMeetingSummary(meeting.id, draft);
@@ -348,6 +355,71 @@ export function PostCallView() {
           )}
         </div>
       </section>
+
+      {(liveInsights.length > 0 || mcpInvocations.length > 0) && (
+        <div className="grid-two-wide">
+          <section className="card">
+            <h3>Live Coaching &amp; Ask AI ({liveInsights.length})</h3>
+            {liveInsights.length === 0 ? (
+              <p className="muted-text">Không có thẻ gợi ý nào được lưu trong phiên này.</p>
+            ) : (
+              <div className="cards-scroll">
+                {liveInsights.map((card) => (
+                  <article key={card.id} className={`coach-card kind-${card.kind}`}>
+                    <div className="coach-head">
+                      <strong>{card.title}</strong>
+                      <span className="tabular timestamp">
+                        {formatDurationMs(card.created_at_ms)}
+                      </span>
+                    </div>
+                    <p>{card.content}</p>
+                    {card.source_mcp_invocation_ids.length > 0 && (
+                      <div className="provenance-row">
+                        {card.source_mcp_invocation_ids.map((invId) => {
+                          const matched = invocationById.get(invId);
+                          return (
+                            <span key={invId} className="provenance-badge">
+                              {matched
+                                ? `Nguồn MCP: ${matched.server_id}/${matched.tool_name}`
+                                : `Nguồn MCP: ${invId}`}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="card">
+            <h3>Tra cứu MCP trong cuộc họp ({mcpInvocations.length})</h3>
+            {mcpInvocations.length === 0 ? (
+              <p className="muted-text">Không có lệnh gọi MCP nào trong phiên này.</p>
+            ) : (
+              <div className="mcp-result-list">
+                {mcpInvocations.map((inv) => (
+                  <article key={inv.id} className="mcp-result-card">
+                    <div className="proposal-head">
+                      <div className="meta-line">
+                        <strong>
+                          {inv.server_id}/{inv.tool_name}
+                        </strong>
+                        <span className={`origin-badge origin-${inv.origin}`}>
+                          {mcpOriginLabel(inv.origin)}
+                        </span>
+                      </div>
+                      <span className="pill">{inv.status}</span>
+                    </div>
+                    {inv.result_summary && <p className="muted-text">{inv.result_summary}</p>}
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
 
       <div className="grid-two-wide">
         <section className="card">
