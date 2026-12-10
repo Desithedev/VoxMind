@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Component, Path, PathBuf};
 
+use core_types::{LanguageMode, VietnameseLocalPipeline};
 use sha2::{Digest, Sha256};
 
 use crate::error::SttError;
@@ -49,6 +50,8 @@ impl fmt::Display for ModelLicense {
 pub struct ModelFileSpec {
     /// Relative path inside `<models_dir>/<model_id>/`.
     pub relative_path: String,
+    /// Upstream HTTPS download URL for this file artifact.
+    pub download_url: String,
     /// Optional expected lowercase SHA-256 hex digest.
     pub sha256: Option<String>,
 }
@@ -90,6 +93,7 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             source_repo: "k2-fsa/sherpa-onnx".to_string(),
             files: vec![ModelFileSpec {
                 relative_path: "silero_vad.onnx".to_string(),
+                download_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx".to_string(),
                 sha256: None,
             }],
         },
@@ -105,14 +109,17 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             files: vec![
                 ModelFileSpec {
                     relative_path: "encoder_model.onnx".to_string(),
+                    download_url: "https://huggingface.co/Masterx/moonshine-streaming-tiny-vi-ONNX/resolve/main/encoder_int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "decoder_model_merged.onnx".to_string(),
+                    download_url: "https://huggingface.co/Masterx/moonshine-streaming-tiny-vi-ONNX/resolve/main/decoder_kv_int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "tokens.txt".to_string(),
+                    download_url: "https://huggingface.co/Masterx/moonshine-streaming-tiny-vi-ONNX/resolve/main/tokenizer.json".to_string(),
                     sha256: None,
                 },
             ],
@@ -128,14 +135,17 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             files: vec![
                 ModelFileSpec {
                     relative_path: "encoder.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small.en/resolve/main/small.en-encoder.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "decoder.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small.en/resolve/main/small.en-decoder.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "tokens.txt".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small.en/resolve/main/small.en-tokens.txt".to_string(),
                     sha256: None,
                 },
             ],
@@ -153,14 +163,17 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             files: vec![
                 ModelFileSpec {
                     relative_path: "encoder.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/main/turbo-encoder.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "decoder.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/main/turbo-decoder.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "tokens.txt".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/main/turbo-tokens.txt".to_string(),
                     sha256: None,
                 },
             ],
@@ -178,18 +191,22 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             files: vec![
                 ModelFileSpec {
                     relative_path: "encoder.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/encoder.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "decoder.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/decoder.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "joiner.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/joiner.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "tokens.txt".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/tokens.txt".to_string(),
                     sha256: None,
                 },
             ],
@@ -207,19 +224,50 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             files: vec![
                 ModelFileSpec {
                     relative_path: "encoder_model.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/encoder_model.ort".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "decoder_model_merged.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/decoder_model_merged.ort".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "tokens.txt".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/tokens.txt".to_string(),
                     sha256: None,
                 },
             ],
         },
     ]
+}
+
+/// Returns the ordered list of manifest model IDs required to run local STT for the given
+/// `(language, vi_pipeline)` configuration.
+#[must_use]
+pub fn required_model_ids_for_config(
+    language: LanguageMode,
+    vi_pipeline: VietnameseLocalPipeline,
+) -> Vec<&'static str> {
+    match language {
+        LanguageMode::Vietnamese => match vi_pipeline {
+            VietnameseLocalPipeline::MitMoonshineStreaming => {
+                vec!["silero-vad", "moonshine-streaming-tiny-vi"]
+            }
+            VietnameseLocalPipeline::MitMoonshinePlusWhisperTurbo => vec![
+                "silero-vad",
+                "moonshine-streaming-tiny-vi",
+                "whisper-large-v3-turbo-int8",
+            ],
+            VietnameseLocalPipeline::OptInNonCommercialZipformerMoonshine => vec![
+                "silero-vad",
+                "zipformer-30m-rnnt-streaming-6000h",
+                "moonshine-base-vi",
+            ],
+        },
+        LanguageMode::English => vec!["silero-vad", "whisper-small-en"],
+        LanguageMode::Bilingual => vec!["silero-vad", "whisper-large-v3-turbo-int8"],
+    }
 }
 
 /// Looks up a manifest entry by `model_id` in [`default_model_manifest`].
@@ -305,7 +353,7 @@ pub fn validate_model_dir(
     Ok(model_dir)
 }
 
-fn validate_manifest_id(id: &str) -> Result<(), SttError> {
+pub(crate) fn validate_manifest_id(id: &str) -> Result<(), SttError> {
     if id.is_empty() {
         return Err(SttError::InvalidModelPath {
             path: PathBuf::from(id),
@@ -327,7 +375,15 @@ fn validate_manifest_id(id: &str) -> Result<(), SttError> {
     }
     let mut components = path.components();
     match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
+        (Some(Component::Normal(_)), None) => {
+            if is_windows_reserved_name(id) {
+                return Err(SttError::InvalidModelPath {
+                    path: path.to_path_buf(),
+                    reason: "model id uses a reserved Windows device name".to_string(),
+                });
+            }
+            Ok(())
+        }
         _ => Err(SttError::InvalidModelPath {
             path: path.to_path_buf(),
             reason: "model id must be a single normal path component".to_string(),
@@ -335,7 +391,7 @@ fn validate_manifest_id(id: &str) -> Result<(), SttError> {
     }
 }
 
-fn validate_relative_model_path(relative_path: &str) -> Result<(), SttError> {
+pub(crate) fn validate_relative_model_path(relative_path: &str) -> Result<(), SttError> {
     if relative_path.is_empty() {
         return Err(SttError::InvalidModelPath {
             path: PathBuf::from(relative_path),
@@ -357,11 +413,25 @@ fn validate_relative_model_path(relative_path: &str) -> Result<(), SttError> {
     }
     let mut count = 0usize;
     for component in path.components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(SttError::InvalidModelPath {
-                path: path.to_path_buf(),
-                reason: "model file relative_path contains non-normal path component".to_string(),
-            });
+        match component {
+            Component::Normal(part) => {
+                if let Some(s) = part.to_str() {
+                    if is_windows_reserved_name(s) {
+                        return Err(SttError::InvalidModelPath {
+                            path: path.to_path_buf(),
+                            reason: "model file relative_path uses a reserved Windows device name"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            _ => {
+                return Err(SttError::InvalidModelPath {
+                    path: path.to_path_buf(),
+                    reason: "model file relative_path contains non-normal path component"
+                        .to_string(),
+                });
+            }
         }
         count += 1;
     }
@@ -374,7 +444,40 @@ fn validate_relative_model_path(relative_path: &str) -> Result<(), SttError> {
     Ok(())
 }
 
-fn compute_file_sha256(path: &Path) -> Result<String, SttError> {
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment
+        .trim_end_matches([' ', '.'])
+        .split('.')
+        .next()
+        .unwrap_or("");
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn compute_file_sha256(path: &Path) -> Result<String, SttError> {
     let file = File::open(path).map_err(|_| SttError::ModelFileMissing {
         path: path.to_path_buf(),
     })?;
@@ -449,6 +552,7 @@ mod tests {
             source_repo: "test/repo".to_string(),
             files: vec![ModelFileSpec {
                 relative_path: "model.onnx".to_string(),
+                download_url: "https://example.com/model.onnx".to_string(),
                 sha256: Some(expected_hash),
             }],
         };
@@ -474,6 +578,75 @@ mod tests {
     }
 
     #[test]
+    fn manifest_urls_and_required_model_ids_match_pipelines() {
+        let manifest = default_model_manifest();
+        let silero = find_manifest_entry("silero-vad").expect("silero-vad");
+        assert_eq!(
+            silero.files[0].download_url,
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+        );
+
+        for entry in &manifest {
+            if entry.id != "silero-vad" {
+                for file in &entry.files {
+                    assert!(
+                        file.download_url.starts_with("https://huggingface.co/")
+                            && file.download_url.contains("/resolve/main/"),
+                        "unexpected HF URL for {}/{}: {}",
+                        entry.id,
+                        file.relative_path,
+                        file.download_url
+                    );
+                }
+            }
+        }
+
+        assert_eq!(
+            required_model_ids_for_config(
+                LanguageMode::Vietnamese,
+                VietnameseLocalPipeline::MitMoonshineStreaming
+            ),
+            vec!["silero-vad", "moonshine-streaming-tiny-vi"]
+        );
+        assert_eq!(
+            required_model_ids_for_config(
+                LanguageMode::Vietnamese,
+                VietnameseLocalPipeline::MitMoonshinePlusWhisperTurbo
+            ),
+            vec![
+                "silero-vad",
+                "moonshine-streaming-tiny-vi",
+                "whisper-large-v3-turbo-int8"
+            ]
+        );
+        assert_eq!(
+            required_model_ids_for_config(
+                LanguageMode::Vietnamese,
+                VietnameseLocalPipeline::OptInNonCommercialZipformerMoonshine
+            ),
+            vec![
+                "silero-vad",
+                "zipformer-30m-rnnt-streaming-6000h",
+                "moonshine-base-vi"
+            ]
+        );
+        assert_eq!(
+            required_model_ids_for_config(
+                LanguageMode::English,
+                VietnameseLocalPipeline::MitMoonshineStreaming
+            ),
+            vec!["silero-vad", "whisper-small-en"]
+        );
+        assert_eq!(
+            required_model_ids_for_config(
+                LanguageMode::Bilingual,
+                VietnameseLocalPipeline::MitMoonshineStreaming
+            ),
+            vec!["silero-vad", "whisper-large-v3-turbo-int8"]
+        );
+    }
+
+    #[test]
     fn validate_model_dir_rejects_path_traversal_and_empty_files() {
         let dir = tempdir().expect("tempdir");
         let outside_file = dir.path().join("secret.onnx");
@@ -489,6 +662,7 @@ mod tests {
             source_repo: "test/repo".to_string(),
             files: vec![ModelFileSpec {
                 relative_path: rel.to_string(),
+                download_url: "https://example.com/model.onnx".to_string(),
                 sha256: None,
             }],
         };
