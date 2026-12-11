@@ -113,11 +113,20 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   },
 
   saveSettings: async (input) => {
+    const previousModelsDir = get().settings?.models_dir;
     set({ saving: true, error: null });
     try {
       // Write-only secrets pass straight to Rust KeyringSecretStore; only sanitized flags return.
       const saved = await commands.saveSettings(input);
-      set({ settings: saved, saving: false });
+      let models = get().models;
+      if (previousModelsDir !== saved.models_dir) {
+        try {
+          models = await commands.listModels();
+        } catch {
+          // Best-effort refresh; keep saved settings even if listing models fails.
+        }
+      }
+      set({ settings: saved, models, saving: false });
       return saved;
     } catch (err) {
       set({ saving: false, error: formatAppError(err) });

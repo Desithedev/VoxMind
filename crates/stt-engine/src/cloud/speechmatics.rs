@@ -14,9 +14,16 @@ use crate::cloud::dialect::{
 };
 use crate::error::SttError;
 
-/// Speechmatics Real-Time WebSocket dialect (`wss://eu2.rt.speechmatics.com/v2/<lang>`).
+/// Speechmatics Real-Time WebSocket dialect (`wss://eu2.rt.speechmatics.com/v2`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpeechmaticsDialect;
+
+const fn speechmatics_language(language: LanguageMode) -> &'static str {
+    match language {
+        LanguageMode::Vietnamese => "vi",
+        LanguageMode::English | LanguageMode::Bilingual => "en",
+    }
+}
 
 impl CloudSttDialect for SpeechmaticsDialect {
     fn engine_name(&self) -> &'static str {
@@ -26,12 +33,11 @@ impl CloudSttDialect for SpeechmaticsDialect {
     fn build_request(
         &self,
         cfg: &CloudSttConfig,
-        language: LanguageMode,
+        _language: LanguageMode,
     ) -> Result<WsRequest, SttError> {
-        let lang = language_tag(language);
         let url = match non_empty_override(cfg) {
             Some(raw) => validate_cloud_ws_url(raw)?,
-            None => validate_cloud_ws_url(&format!("wss://eu2.rt.speechmatics.com/v2/{lang}"))?,
+            None => validate_cloud_ws_url("wss://eu2.rt.speechmatics.com/v2")?,
         };
         build_ws_request_with_auth(
             &url,
@@ -47,11 +53,7 @@ impl CloudSttDialect for SpeechmaticsDialect {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .unwrap_or("enhanced");
-        let lang = match language {
-            LanguageMode::Vietnamese => "vi",
-            LanguageMode::English => "en",
-            LanguageMode::Bilingual => "en",
-        };
+        let lang = speechmatics_language(language);
         let payload = json!({
             "message": "StartRecognition",
             "audio_format": {
@@ -189,4 +191,53 @@ fn extract_speechmatics_transcript(val: &Value) -> String {
         }
     }
     parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use core_types::CloudSttProviderKind;
+
+    use super::*;
+
+    #[test]
+    fn speechmatics_default_url_and_start_recognition_are_valid_across_languages() {
+        let dialect = SpeechmaticsDialect;
+        let cfg = CloudSttConfig {
+            provider: CloudSttProviderKind::Speechmatics,
+            api_key: "sm_live_key".to_owned(),
+            ..CloudSttConfig::default()
+        };
+
+        for (mode, expected_lang) in [
+            (LanguageMode::Vietnamese, "vi"),
+            (LanguageMode::English, "en"),
+            (LanguageMode::Bilingual, "en"),
+        ] {
+            let req = dialect.build_request(&cfg, mode).expect("build request");
+            assert_eq!(req.uri().to_string(), "wss://eu2.rt.speechmatics.com/v2");
+            assert_eq!(
+                req.headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer sm_live_key")
+            );
+
+            let msg = dialect
+                .initial_message(&cfg, mode)
+                .expect("StartRecognition message");
+            let Message::Text(txt) = msg else {
+                panic!("expected JSON text StartRecognition frame");
+            };
+            let val: Value = serde_json::from_str(txt.as_str()).expect("valid json");
+            assert_eq!(
+                val.get("message").and_then(Value::as_str),
+                Some("StartRecognition")
+            );
+            assert_eq!(
+                val.pointer("/transcription_config/language")
+                    .and_then(Value::as_str),
+                Some(expected_lang)
+            );
+        }
+    }
 }

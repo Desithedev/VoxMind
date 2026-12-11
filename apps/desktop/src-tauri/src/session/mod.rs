@@ -392,6 +392,23 @@ impl SessionManager {
         })
     }
 
+    /// Releases background desktop resources on application exit (audio preview, in-flight model
+    /// downloads, and connected MCP server child processes).
+    pub async fn shutdown(&self) {
+        let tokens: Vec<CancelDownloadToken> = {
+            let active = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            active.values().cloned().collect()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+        self.stop_audio_preview().await;
+        self.mcp_pool.disconnect_all().await;
+    }
+
     fn emit_session_state(&self, snap: &SessionSnapshotDto, error_message: Option<String>) {
         self.event_sink
             .emit(SessionRuntimeEvent::SessionState(SessionStateEvent {

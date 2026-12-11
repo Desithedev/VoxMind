@@ -6,3 +6,4 @@ target/
 node_modules/
 apps/desktop/dist/
 apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/native-libs/

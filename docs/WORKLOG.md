@@ -1,8 +1,8 @@
 # Sổ 2: Sổ Làm Việc & Bản Đồ Kiến Trúc (Worklog & Module Map)
 
-**Cập nhật lần cuối:** 2026-12-10
-**Nhánh hiện tại:** `main` (đã merge toàn bộ `refactor/be-modular-oop` từ gốc `aad8ce6`)
-**Trạng thái tổng thể:** Phases 1–4 + Final Security/Logic/Benchmark Audit + Tái cấu trúc BE Hexagonal/OOP (`<= 500` dòng/file, 10/10 Quality Gates, Adversarial Review + Hardening) + Bộ rule `.agents/rules/vibe-coding-workflow.md` + `docs/CODEX_HANDOFF.md` đã hoàn tất trên `main`.
+**Cập nhật lần cuối:** 2026-12-11
+**Nhánh hiện tại:** `feat/launch-readiness-completion` (tách từ `main` tại `2ec1e86`)
+**Trạng thái tổng thể:** Hoàn thiện Launch-Readiness trên `feat/launch-readiness-completion` — đóng gói bộ cài Windows MSI + NSIS kèm 4 DLL `sherpa-onnx`/`onnxruntime` trong `$INSTDIR`, kiểm chứng chạy thực tế binary độc lập (0 panic/0 stderr, thoát sạch 42ms), kiểm chứng phần cứng WASAPI thật và Silero VAD ONNX thật (280.7x realtime), vá Speechmatics RT v2 Bilingual handshake, thêm graceful shutdown khi đóng app (dọn audio preview & tiến trình MCP stdio), và tự động làm mới danh sách model khi đổi `models_dir`.
 
 ---
 
@@ -43,3 +43,21 @@
 - [x] Chạy toàn bộ `scripts/quality-gates.ps1` (10/10 gates xanh: `127/127` file BE `<= 500` dòng, `0` ký tự `U+00B7`, `0` panic/unsafe/unwrap/expect trong `122` file non-test, `fmt`, `clippy -D warnings`, `rustdoc -D warnings`, 113 Rust tests debug & `--release` + 1 pre-existing ignored WASAPI hardware smoke, 0 copyleft runtime deps, FE `tsc` + 9/9 Vitest + `vite build`, 0 drift `bindings.ts`)
 - [x] Chạy Adversarial Review Agent độc lập trên diff `master..HEAD` và vá dứt điểm 3 High + 2 Medium + 2 Low findings (`Debug` redaction trên 3 write-only DTO, teardown chống kẹt `Finalizing` ở `stop_meeting`/`start_meeting`, thứ tự DB-before-state ở `pause`/`resume`, đồng bộ `switch_language` sang failover watcher, guard `"error": null` ở OpenAI adapter, emit `AskAiTurnState::Failed` khi `list_enabled_tools` lỗi) + kiểm định lại 10/10 quality gates
 - [x] Tạo bộ rule `.agents/rules/vibe-coding-workflow.md`, `AGENTS.md`, tài liệu bàn giao `docs/CODEX_HANDOFF.md` và merge fast-forward sang nhánh `main`
+
+---
+
+## 4. Tiến Độ Nhánh `feat/launch-readiness-completion` (Launch-Readiness & Production Packaging)
+
+- [x] **Đóng gói Windows Production (`tauri build`) & Native DLL Bundling:**
+  - Cài `@tauri-apps/cli@2.13.0` và thêm script `"tauri": "tauri"` trong `apps/desktop/package.json`.
+  - Tạo `apps/desktop/src-tauri/tauri.windows.conf.json` khai báo `bundle.resources` ánh xạ 4 DLL gốc (`onnxruntime.dll`, `onnxruntime_providers_shared.dll`, `sherpa-onnx-c-api.dll`, `sherpa-onnx-cxx-api.dll`) vào thẳng `$INSTDIR` cạnh `call-agent-desktop.exe`.
+  - Cập nhật `apps/desktop/src-tauri/build.rs` tự động stage 4 DLL từ `target/` sang `apps/desktop/src-tauri/native-libs/` (đã thêm vào `.gitignore`) trước `tauri_build::build()`.
+  - Build thành công 2 bộ cài thực tế: `Call Agent_0.1.0_x64_en-US.msi` (19.29 MiB) và `Call Agent_0.1.0_x64-setup.exe` (13.00 MiB), xác nhận WiX `main.wxs` & NSIS `installer.nsi` đều gói đủ 4 DLL trong `$INSTDIR`.
+- [x] **Sửa lỗi Speechmatics RT v2 Bilingual Handshake:** đổi endpoint mặc định `SpeechmaticsDialect::build_request` sang `wss://eu2.rt.speechmatics.com/v2` (tránh gửi `/v2/multi` không hợp lệ khi `LanguageMode::Bilingual`) + unit test regression.
+- [x] **Graceful Desktop Shutdown (Chống rò rỉ tiến trình MCP & Audio Preview):** thêm `McpServerPool::disconnect_all`, `SessionManager::shutdown`, và nối `tauri::RunEvent::Exit` (bọc `tokio::time::timeout` trong `async move` bên trong `tauri::async_runtime::block_on` — phát hiện và vá ngay panic reactor khi test đóng cửa sổ thật) + 2 integration tests.
+- [x] **Làm mới catalog mô hình khi đổi `models_dir`:** `useSettingsStore.saveSettings` tự gọi `commands.listModels()` khi `models_dir` thay đổi + Vitest regression test.
+- [x] **Kiểm chứng phần cứng, binary độc lập & mô hình ONNX thật:**
+  - Copy riêng `call-agent-desktop.exe` + 4 DLL vào thư mục tạm cô lập ngoài repo: cửa sổ `Rust Live Meeting Agent` hiển thị bình thường, khởi tạo `meetings.db` WAL, đóng bằng `WM_CLOSE` trong `42 ms` với `ExitCode=0`, `STDOUT=[]`, `STDERR=[]`.
+  - `cargo test -p audio-capture -- --ignored --nocapture`: PASS (`test_windows_wasapi_lists_devices_smoke`).
+  - `call-agent-probe devices`: liệt kê thiết bị WASAPI thật (Realtek Mic + Realtek Speakers + NVIDIA Audio).
+  - `call-agent-probe benchmark --full --silero-vad-model <silero_vad.onnx>` (643,854 bytes thật): AEC3 `28.66 dB` (113.2x realtime), Silero VAD ONNX thật `280.7x realtime` (RTF `0.003563`, 6 segments), Auto-Fallback `0.215 ms`, SQLite FTS5 p95 `1.951 ms`.

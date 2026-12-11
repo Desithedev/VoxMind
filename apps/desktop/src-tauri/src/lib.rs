@@ -164,7 +164,17 @@ pub fn run() -> Result<(), AppError> {
             .build(tauri::generate_context!())
             .map_err(|err| AppError::Internal(format!("Tauri application build failed: {err}")))?;
 
-    app.run(|_, _| {});
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(manager) = app_handle.try_state::<Arc<SessionManager>>() {
+                let manager_arc = Arc::clone(manager.inner());
+                tauri::async_runtime::block_on(async move {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), manager_arc.shutdown()).await;
+                });
+            }
+        }
+    });
     Ok(())
 }
 

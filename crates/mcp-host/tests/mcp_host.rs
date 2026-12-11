@@ -620,3 +620,21 @@ async fn test_rmcp_client_adapter_lists_and_calls_tools_over_real_stdio_child_pr
     .unwrap();
     assert!(matches!(err, McpError::ConnectionFailed { .. }), "{err:?}");
 }
+
+#[tokio::test]
+async fn test_pool_disconnect_all_reaps_all_connected_servers() {
+    let pool = McpServerPool::new(McpPoolConfig::default());
+    pool.connect_server(mock_server_config("mock-a"), None)
+        .await
+        .expect("connect mock-a");
+    pool.connect_server(mock_server_config("mock-b"), None)
+        .await
+        .expect("connect mock-b");
+    assert_eq!(pool.server_statuses().await.len(), 2);
+
+    pool.disconnect_all().await;
+    assert!(
+        pool.server_statuses().await.is_empty(),
+        "disconnect_all must drain and shut down all registered servers"
+    );
+}

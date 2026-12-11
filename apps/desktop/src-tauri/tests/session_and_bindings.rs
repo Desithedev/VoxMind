@@ -2536,3 +2536,108 @@ async fn test_upsert_webhook_rejects_userinfo_url_without_mutating_secret_store(
         "invalid webhook URL must not mutate SecretStore"
     );
 }
+
+#[tokio::test]
+async fn test_session_manager_shutdown_stops_preview_and_disconnects_mcp_pool() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let audio_backend = Arc::new(MockAudioBackend::new(
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        48_000,
+    ));
+    let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(FakeSttFactory {
+        saw_audio: Arc::new(AtomicBool::new(false)),
+    });
+    let sink = Arc::new(RecordingEventSink::default());
+
+    let client_calls = Arc::new(AtomicUsize::new(0));
+    let recorded_calls = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(ScriptedMcpClient {
+        tools: vec![McpToolDescriptor {
+            server_id: "crm".to_owned(),
+            tool_name: "ping".to_owned(),
+            description: Some("Ping".to_owned()),
+            input_schema_json: "{}".to_owned(),
+            read_only_hint: Some(true),
+            effective_policy: ToolPolicy::AutoReadOnly,
+        }],
+        call_count: Arc::clone(&client_calls),
+        calls: Arc::clone(&recorded_calls),
+        closed: AtomicBool::new(false),
+        responder: Arc::new(|_, _| {
+            Ok(McpToolCallResult {
+                summary_text: "pong".to_owned(),
+                raw_json: "{}".to_owned(),
+                is_error: false,
+                duration_ms: 1,
+            })
+        }),
+    });
+
+    struct DirectClientConnector(Arc<ScriptedMcpClient>);
+
+    #[async_trait]
+    impl McpConnector for DirectClientConnector {
+        async fn connect(
+            &self,
+            _config: &McpServerConfig,
+            _bearer_token: Option<&str>,
+        ) -> Result<Arc<dyn McpTransportClient>, McpError> {
+            Ok(Arc::clone(&self.0) as Arc<dyn McpTransportClient>)
+        }
+    }
+
+    let connector = Arc::new(DirectClientConnector(Arc::clone(&client)));
+
+    let manager = SessionManager::initialize_with_mcp_connector(
+        paths,
+        secrets,
+        audio_backend,
+        stt_factory,
+        sink,
+        connector,
+    )
+    .await
+    .expect("init manager");
+
+    manager
+        .upsert_mcp_server(UpsertMcpServerInput {
+            id: "crm".to_owned(),
+            name: "CRM".to_owned(),
+            enabled: true,
+            default_tool_policy: None,
+            tool_policies: BTreeMap::new(),
+            transport: McpTransportInput::Stdio {
+                command: "mock-crm".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            auth_token: None,
+        })
+        .await
+        .expect("upsert mcp");
+    let test_res = manager.test_mcp_server("crm").await.expect("connect crm");
+    assert!(test_res.ok);
+
+    manager
+        .start_audio_preview(None, None)
+        .await
+        .expect("start preview");
+
+    manager.shutdown().await;
+
+    assert!(
+        client.closed.load(Ordering::SeqCst),
+        "shutdown must gracefully close connected MCP clients"
+    );
+    let servers = manager.list_mcp_servers().await.expect("list mcp");
+    assert_eq!(servers[0].state, McpServerStateDto::Disconnected);
+}

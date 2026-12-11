@@ -920,4 +920,50 @@ describe("useSettingsStore & useIntelligenceStore", () => {
     expect(cancelled).toBe(true);
     expect(cancelledModels).toEqual(["zipformer-vi-30m"]);
   });
+
+  it("refreshes local model catalog automatically when saveSettings changes models_dir", async () => {
+    let listModelsCalls = 0;
+    const refreshedModels: ModelStatusDto[] = [
+      {
+        id: "silero-vad",
+        display_name: "Silero VAD v5",
+        license: "mit",
+        is_non_commercial: false,
+        description: "MIT voice activity detector",
+        approx_size_bytes: 2_000_000,
+        source_repo: "k2-fsa/sherpa-onnx",
+        installed: false,
+        missing_files: ["silero_vad.onnx"],
+        installed_bytes: 0,
+        verified_sha256: false,
+        file_hashes: {},
+      },
+    ];
+
+    mockIPC((cmd, payload) => {
+      if (cmd === "save_settings") {
+        const wrapped = payload as { input: SaveAppSettingsInput };
+        return wrapped.input.settings;
+      }
+      if (cmd === "list_models") {
+        listModelsCalls += 1;
+        return refreshedModels;
+      }
+      return null;
+    });
+
+    const initial = makeDefaultSettings({ models_dir: "C:/call-agent/models-a" });
+    useSettingsStore.getState().hydrateFromBootstrap(initial, makeModels(), []);
+
+    await useSettingsStore.getState().saveSettings({
+      settings: { ...initial, models_dir: "D:/custom-models" },
+      fast_llm_api_key: null,
+      strong_llm_api_key: null,
+      cloud_stt_api_key: null,
+    });
+
+    expect(listModelsCalls).toBe(1);
+    expect(useSettingsStore.getState().settings?.models_dir).toBe("D:/custom-models");
+    expect(useSettingsStore.getState().models).toEqual(refreshedModels);
+  });
 });
