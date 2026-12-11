@@ -2641,3 +2641,113 @@ async fn test_session_manager_shutdown_stops_preview_and_disconnects_mcp_pool() 
     let servers = manager.list_mcp_servers().await.expect("list mcp");
     assert_eq!(servers[0].state, McpServerStateDto::Disconnected);
 }
+
+#[tokio::test]
+async fn test_session_manager_shutdown_during_active_and_paused_call_finalizes_wav_flushes_stt_and_recovers(
+) {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let audio_backend = Arc::new(MockAudioBackend::new(
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        AudioStreamFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        },
+        48_000,
+    ));
+    let stt_factory: Arc<dyn SttProviderFactory> = Arc::new(FakeSttFactory {
+        saw_audio: Arc::new(AtomicBool::new(false)),
+    });
+    let sink = Arc::new(RecordingEventSink::default());
+
+    let manager = SessionManager::initialize(
+        paths.clone(),
+        Arc::clone(&secrets),
+        Arc::clone(&audio_backend) as Arc<dyn audio_capture::AudioCaptureBackend>,
+        Arc::clone(&stt_factory),
+        Arc::clone(&sink) as Arc<dyn SessionEventSink>,
+    )
+    .await
+    .expect("init manager");
+
+    let snap = manager
+        .start_meeting(StartMeetingRequest {
+            title: "Shutdown WAV + Pause Recovery".to_owned(),
+            pre_call_brief: "Verify clean WAV header and paused recovery".to_owned(),
+            stt_mode: Some(SttMode::Local),
+            language_mode: Some(LanguageMode::Vietnamese),
+            vi_pipeline: Some(VietnameseLocalPipeline::MitMoonshineStreaming),
+            non_commercial_license_accepted: Some(false),
+            input_device_id: None,
+            output_device_id: None,
+        })
+        .await
+        .expect("start meeting");
+    let meeting_id = snap.active_meeting_id.expect("active meeting id");
+
+    // Push synthetic audio so StereoWavRecorder writes samples and STT receives signal.
+    let tone = vec![0.25_f32; 4_800];
+    audio_backend.push_mock_samples(SpeakerChannel::You, &tone);
+    audio_backend.push_mock_samples(SpeakerChannel::Them, &tone);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Pause before closing app to test BOTH active teardown and paused crash recovery.
+    let paused_snap = manager.pause_meeting().await.expect("pause meeting");
+    assert_eq!(paused_snap.state, SessionState::Paused);
+
+    manager.shutdown().await;
+    assert!(
+        manager.session_snapshot().active_meeting_id.is_none(),
+        "shutdown must tear down active session handle"
+    );
+
+    // 1) Stereo WAV recording on disk must have a finalized RIFF/WAVE header with non-zero data.
+    let wav_path = paths.recordings_dir.join(format!("{meeting_id}.wav"));
+    let wav_bytes = std::fs::read(&wav_path).expect("read finalized wav");
+    assert!(
+        wav_bytes.len() > 44,
+        "WAV file must contain header + PCM data"
+    );
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    let riff_size = u32::from_le_bytes([wav_bytes[4], wav_bytes[5], wav_bytes[6], wav_bytes[7]]);
+    assert_eq!(
+        usize::try_from(riff_size).expect("u32->usize") + 8,
+        wav_bytes.len(),
+        "RIFF chunk size must be finalized to match file length"
+    );
+    let data_size =
+        u32::from_le_bytes([wav_bytes[40], wav_bytes[41], wav_bytes[42], wav_bytes[43]]);
+    assert!(data_size > 0, "WAV data chunk size must be finalized > 0");
+
+    // 2) Trailing STT segment emitted on stt.stop() must have been flushed into SQLite.
+    let detail = manager
+        .get_meeting_detail(&meeting_id)
+        .await
+        .expect("load meeting detail");
+    assert!(
+        detail
+            .transcript
+            .iter()
+            .any(|seg| seg.text.contains("Chung toi muon nhan bao gia goi Pro")),
+        "trailing STT utterance from stop() must be persisted on shutdown: {:?}",
+        detail.transcript
+    );
+
+    // 3) Restarting SessionManager must recover the interrupted paused meeting automatically.
+    let restarted = SessionManager::initialize(paths, secrets, audio_backend, stt_factory, sink)
+        .await
+        .expect("re-init manager");
+    let boot = restarted.bootstrap_state().await.expect("bootstrap");
+    assert_eq!(boot.session.state, SessionState::Recovered);
+    assert_eq!(boot.session.recovered_meetings.len(), 1);
+    assert_eq!(boot.session.recovered_meetings[0].id, meeting_id);
+    assert_eq!(
+        boot.session.recovered_meetings[0].status,
+        SessionState::Recovered
+    );
+}

@@ -638,3 +638,97 @@ async fn test_pool_disconnect_all_reaps_all_connected_servers() {
         "disconnect_all must drain and shut down all registered servers"
     );
 }
+
+#[tokio::test]
+async fn test_pool_disconnect_all_shuts_down_servers_concurrently() {
+    use async_trait::async_trait;
+    use mcp_host::{McpConnector, McpToolCallResult, McpToolDescriptor};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SlowShutdownClient {
+        delay: Duration,
+        closed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl McpTransportClient for SlowShutdownClient {
+        async fn list_tools(&self) -> Result<Vec<McpToolDescriptor>, McpError> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _tool_name: &str,
+            _arguments: Value,
+        ) -> Result<McpToolCallResult, McpError> {
+            Ok(McpToolCallResult {
+                summary_text: String::new(),
+                raw_json: "{}".to_owned(),
+                is_error: false,
+                duration_ms: 0,
+            })
+        }
+
+        async fn shutdown(&self) -> Result<(), McpError> {
+            tokio::time::sleep(self.delay).await;
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+    }
+
+    struct SlowConnector {
+        closed_a: Arc<AtomicBool>,
+        closed_b: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl McpConnector for SlowConnector {
+        async fn connect(
+            &self,
+            config: &McpServerConfig,
+            _bearer_token: Option<&str>,
+        ) -> Result<Arc<dyn McpTransportClient>, McpError> {
+            let closed = if config.id == "slow-a" {
+                Arc::clone(&self.closed_a)
+            } else {
+                Arc::clone(&self.closed_b)
+            };
+            Ok(Arc::new(SlowShutdownClient {
+                delay: Duration::from_millis(300),
+                closed,
+            }))
+        }
+    }
+
+    let closed_a = Arc::new(AtomicBool::new(false));
+    let closed_b = Arc::new(AtomicBool::new(false));
+    let pool = McpServerPool::with_connector(
+        McpPoolConfig::default(),
+        Arc::new(SlowConnector {
+            closed_a: Arc::clone(&closed_a),
+            closed_b: Arc::clone(&closed_b),
+        }),
+    );
+
+    pool.connect_server(mock_server_config("slow-a"), None)
+        .await
+        .expect("connect slow-a");
+    pool.connect_server(mock_server_config("slow-b"), None)
+        .await
+        .expect("connect slow-b");
+
+    let start = Instant::now();
+    pool.disconnect_all().await;
+    let elapsed = start.elapsed();
+
+    assert!(closed_a.load(Ordering::SeqCst), "slow-a must be shut down");
+    assert!(closed_b.load(Ordering::SeqCst), "slow-b must be shut down");
+    assert!(
+        elapsed < Duration::from_millis(520),
+        "disconnect_all must shut down servers concurrently (~300ms), took {elapsed:?}"
+    );
+}

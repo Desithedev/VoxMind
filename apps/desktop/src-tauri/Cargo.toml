@@ -37,6 +37,12 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs"] }
 uuid = { version = "1", features = ["v4"] }
 
+# Direct Windows dependency on sherpa-onnx-sys (`links = "sherpa-onnx"`) enforces Cargo's
+# build-script ordering barrier so sherpa-onnx-sys stages the 4 runtime DLLs BEFORE
+# call-agent-desktop's build.rs copies them into native-libs/ for tauri_build::build().
+[target.'cfg(windows)'.dependencies]
+sherpa-onnx-sys = { version = "2.0.3", default-features = false, features = ["shared"] }
+
 [dev-dependencies]
 hmac = "0.12"
 sha2 = "0.10"

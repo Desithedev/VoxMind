@@ -1246,3 +1246,62 @@ async fn test_auto_send_outbox_filtering_status_updates_and_secret_store_guards(
     mem.delete_secret("k1").expect("delete_secret");
     assert!(!mem.has_secret("k1").expect("has_secret after delete"));
 }
+
+#[tokio::test]
+async fn test_recover_crashed_meetings_recovers_recording_paused_and_finalizing_only() {
+    let repo = MeetingRepository::connect_in_memory()
+        .await
+        .expect("connect in-memory");
+
+    for (id, started_at, target_status) in [
+        ("m-rec", 1_000, SessionState::Recording),
+        ("m-paused", 2_000, SessionState::Paused),
+        ("m-fin", 3_000, SessionState::Finalizing),
+        ("m-done", 4_000, SessionState::Completed),
+        ("m-err", 5_000, SessionState::Error),
+    ] {
+        repo.create_meeting(NewMeeting {
+            id: id.to_owned(),
+            title: format!("Meeting {id}"),
+            started_at,
+            stt_mode: SttMode::Local,
+            language_mode: LanguageMode::Vietnamese,
+            audio_path: None,
+            pre_call_brief: String::new(),
+        })
+        .await
+        .expect("create meeting");
+        if target_status != SessionState::Recording {
+            repo.update_meeting_status(id, target_status)
+                .await
+                .expect("update status");
+        }
+    }
+
+    let recovered = repo
+        .recover_crashed_meetings()
+        .await
+        .expect("recover crashed");
+    let recovered_ids: Vec<&str> = recovered.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(recovered_ids, vec!["m-fin", "m-paused", "m-rec"]);
+    assert!(recovered
+        .iter()
+        .all(|m| m.status == SessionState::Recovered));
+
+    assert_eq!(
+        repo.get_meeting_detail("m-done")
+            .await
+            .expect("m-done")
+            .meeting
+            .status,
+        SessionState::Completed
+    );
+    assert_eq!(
+        repo.get_meeting_detail("m-err")
+            .await
+            .expect("m-err")
+            .meeting
+            .status,
+        SessionState::Error
+    );
+}

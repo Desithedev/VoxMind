@@ -26,6 +26,9 @@ fn main() {
 }
 
 fn stage_windows_native_dlls() {
+    println!("cargo:rerun-if-env-changed=SHERPA_ONNX_LIB_DIR");
+    println!("cargo:rerun-if-changed=tauri.windows.conf.json");
+
     let manifest_dir = match std::env::var_os("CARGO_MANIFEST_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from("."),
@@ -40,11 +43,12 @@ fn stage_windows_native_dlls() {
     for dll in WINDOWS_NATIVE_DLLS {
         let Some(src) = find_dll(&search_dirs, dll) else {
             println!(
-                "cargo:warning=native runtime DLL `{dll}` not found in target directories; \
-                 Tauri bundle may fail until sherpa-onnx-sys builds"
+                "cargo:warning=native runtime DLL `{dll}` not found in SHERPA_ONNX_LIB_DIR or \
+                 target directories; Tauri bundle may fail until sherpa-onnx-sys builds"
             );
             continue;
         };
+        println!("cargo:rerun-if-changed={}", src.display());
         let dst = dest_dir.join(dll);
         if should_copy(&src, &dst) {
             if let Err(err) = std::fs::copy(&src, &dst) {
@@ -60,6 +64,10 @@ fn stage_windows_native_dlls() {
 
 fn collect_dll_search_dirs(manifest_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+
+    if let Some(lib_dir) = std::env::var_os("SHERPA_ONNX_LIB_DIR").map(PathBuf::from) {
+        dirs.push(lib_dir);
+    }
 
     if let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) {
         // OUT_DIR is `<target>/<profile>/build/<pkg>-<hash>/out` (or with target triple).
@@ -81,15 +89,15 @@ fn collect_dll_search_dirs(manifest_dir: &Path) -> Vec<PathBuf> {
         push_prebuilt_lib_dirs(&target_dir, &mut dirs);
         dirs.push(target_dir.join("release"));
         dirs.push(target_dir.join("debug"));
+    } else {
+        let workspace_target = manifest_dir.join("..").join("..").join("..").join("target");
+        if let Ok(profile) = std::env::var("PROFILE") {
+            dirs.push(workspace_target.join(&profile));
+        }
+        push_prebuilt_lib_dirs(&workspace_target, &mut dirs);
+        dirs.push(workspace_target.join("release"));
+        dirs.push(workspace_target.join("debug"));
     }
-
-    let workspace_target = manifest_dir.join("..").join("..").join("..").join("target");
-    if let Ok(profile) = std::env::var("PROFILE") {
-        dirs.push(workspace_target.join(&profile));
-    }
-    push_prebuilt_lib_dirs(&workspace_target, &mut dirs);
-    dirs.push(workspace_target.join("release"));
-    dirs.push(workspace_target.join("debug"));
 
     dirs
 }

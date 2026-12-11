@@ -119,14 +119,17 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
       // Write-only secrets pass straight to Rust KeyringSecretStore; only sanitized flags return.
       const saved = await commands.saveSettings(input);
       let models = get().models;
+      let refreshError: string | null = null;
+      let downloadProgress = get().downloadProgress;
       if (previousModelsDir !== saved.models_dir) {
+        downloadProgress = {};
         try {
           models = await commands.listModels();
-        } catch {
-          // Best-effort refresh; keep saved settings even if listing models fails.
+        } catch (refreshErr) {
+          refreshError = formatAppError(refreshErr);
         }
       }
-      set({ settings: saved, models, saving: false });
+      set({ settings: saved, models, downloadProgress, saving: false, error: refreshError });
       return saved;
     } catch (err) {
       set({ saving: false, error: formatAppError(err) });

@@ -34,10 +34,12 @@ impl SessionManager {
         input: SaveAppSettingsInput,
     ) -> Result<AppSettingsDto, AppError> {
         let mut next = input.settings;
-        if next.models_dir.trim().is_empty() {
+        next.models_dir = next.models_dir.trim().to_owned();
+        if next.models_dir.is_empty() {
             next.models_dir = self.paths.models_dir.display().to_string();
         }
-        if next.export_dir.trim().is_empty() {
+        next.export_dir = next.export_dir.trim().to_owned();
+        if next.export_dir.is_empty() {
             next.export_dir = self.paths.export_dir.display().to_string();
         }
 

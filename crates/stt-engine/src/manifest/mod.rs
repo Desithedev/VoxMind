@@ -114,7 +114,7 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             // exported 2-graph packages drop in cleanly, while MIT `whisper-large-v3-turbo-int8`
             // and opt-in `moonshine-base-vi` (`csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized`)
             // remain directly loadable by `sherpa-onnx`.
-            description: "Default commercial-safe MIT Vietnamese streaming/draft ASR (~34M params)"
+            description: "MIT Vietnamese streaming/draft ASR (~34M params; requires 2-graph sherpa-onnx export — use Whisper Large-v3 Turbo or Opt-In Moonshine Base VI for ready-to-run local Vietnamese)"
                 .to_string(),
             approx_size_bytes: 68_000_000,
             source_repo: "moonshine-ai/moonshine-streaming-tiny-vi".to_string(),

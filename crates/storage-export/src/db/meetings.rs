@@ -249,8 +249,8 @@ impl MeetingRepository {
         })
     }
 
-    /// Marks any stale `'recording'` meetings left behind after an unexpected shutdown as
-    /// [`SessionState::Recovered`] and returns the recovered records.
+    /// Marks any stale `'recording'`, `'paused'`, or `'finalizing'` meetings left behind after an
+    /// unexpected shutdown as [`SessionState::Recovered`] and returns the recovered records.
     ///
     /// # Errors
     ///
@@ -262,7 +262,7 @@ impl MeetingRepository {
             "SELECT id, title, started_at, ended_at, duration_ms,
                     status, stt_mode, language_mode, audio_path, pre_call_brief, metrics_json
              FROM meetings
-             WHERE status = 'recording'
+             WHERE status IN ('recording', 'paused', 'finalizing')
              ORDER BY started_at DESC, id DESC",
         )
         .fetch_all(&mut *tx)
@@ -273,9 +273,13 @@ impl MeetingRepository {
             return Ok(Vec::new());
         }
 
-        sqlx::query("UPDATE meetings SET status = 'recovered' WHERE status = 'recording'")
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE meetings
+             SET status = 'recovered'
+             WHERE status IN ('recording', 'paused', 'finalizing')",
+        )
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
 

@@ -392,8 +392,10 @@ impl SessionManager {
         })
     }
 
-    /// Releases background desktop resources on application exit (audio preview, in-flight model
-    /// downloads, and connected MCP server child processes).
+    /// Releases all desktop resources on application exit: cancels in-flight model downloads,
+    /// cleanly stops any active recording (finalizing the stereo WAV header and flushing trailing
+    /// STT segments to SQLite while keeping the meeting recoverable on restart), stops audio
+    /// preview, and disconnects all MCP server child processes.
     pub async fn shutdown(&self) {
         let tokens: Vec<CancelDownloadToken> = {
             let active = self
@@ -405,7 +407,8 @@ impl SessionManager {
         for token in tokens {
             token.cancel();
         }
-        self.stop_audio_preview().await;
+        self.teardown_active_for_shutdown().await;
+        self.stop_preview_internal().await;
         self.mcp_pool.disconnect_all().await;
     }
 

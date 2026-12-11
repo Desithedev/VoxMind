@@ -170,7 +170,7 @@ pub fn run() -> Result<(), AppError> {
                 let manager_arc = Arc::clone(manager.inner());
                 tauri::async_runtime::block_on(async move {
                     let _ =
-                        tokio::time::timeout(Duration::from_secs(3), manager_arc.shutdown()).await;
+                        tokio::time::timeout(Duration::from_secs(5), manager_arc.shutdown()).await;
                 });
             }
         }

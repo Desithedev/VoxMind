@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use chrono::Utc;
 use core_types::{LanguageMode, SessionState};
@@ -389,5 +390,55 @@ impl SessionManager {
         }
         self.emit_session_state(&self.session_snapshot(), None);
         self.get_meeting_detail(meeting_id).await
+    }
+
+    /// Cleanly tears down an active recording or paused session on desktop exit so the stereo WAV
+    /// header is finalized on disk and trailing STT segments flush to SQLite while keeping the
+    /// SQLite meeting row recoverable on the next launch (without blocking exit on remote LLM).
+    pub(super) async fn teardown_active_for_shutdown(&self) {
+        let active_opt = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active.take()
+        };
+        let Some(mut active) = active_opt else {
+            return;
+        };
+
+        let _ = active.stop_tx.send(true);
+        let _ = active.intel_stop_tx.send(true);
+
+        if let Some(capture) = active.capture.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || capture.stop()),
+            )
+            .await;
+        }
+        if let Some(task) = active.audio_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+        }
+        if let Some(task) = active.meter_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+        }
+        if let Some(task) = active.metrics_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stt = active.stt_provider.lock().await;
+            let _ = stt.stop().await;
+        })
+        .await;
+        if let Some(task) = active.transcript_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+        if let Some(task) = active.intelligence_task.take() {
+            task.abort();
+        }
+        let live_event_task = active.live_event_task.take();
+        drop(active);
+        if let Some(task) = live_event_task {
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+        }
     }
 }

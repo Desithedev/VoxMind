@@ -954,6 +954,18 @@ describe("useSettingsStore & useIntelligenceStore", () => {
 
     const initial = makeDefaultSettings({ models_dir: "C:/call-agent/models-a" });
     useSettingsStore.getState().hydrateFromBootstrap(initial, makeModels(), []);
+    useSettingsStore.getState().setDownloadProgress({
+      model_id: "silero-vad",
+      file_name: "silero_vad.onnx",
+      file_index: 1,
+      file_count: 1,
+      downloaded_bytes: 100,
+      total_bytes: 100,
+      overall_downloaded_bytes: 100,
+      overall_total_bytes: 100,
+      completed: true,
+      error: null,
+    });
 
     await useSettingsStore.getState().saveSettings({
       settings: { ...initial, models_dir: "D:/custom-models" },
@@ -965,5 +977,34 @@ describe("useSettingsStore & useIntelligenceStore", () => {
     expect(listModelsCalls).toBe(1);
     expect(useSettingsStore.getState().settings?.models_dir).toBe("D:/custom-models");
     expect(useSettingsStore.getState().models).toEqual(refreshedModels);
+    expect(useSettingsStore.getState().downloadProgress).toEqual({});
+    expect(useSettingsStore.getState().error).toBeNull();
+  });
+
+  it("surfaces listModels error while keeping saved settings when models_dir refresh fails", async () => {
+    mockIPC((cmd, payload) => {
+      if (cmd === "save_settings") {
+        const wrapped = payload as { input: SaveAppSettingsInput };
+        return wrapped.input.settings;
+      }
+      if (cmd === "list_models") {
+        throw new Error("permission denied on models_dir");
+      }
+      return null;
+    });
+
+    const initial = makeDefaultSettings({ models_dir: "C:/call-agent/models-a" });
+    useSettingsStore.getState().hydrateFromBootstrap(initial, makeModels(), []);
+
+    const saved = await useSettingsStore.getState().saveSettings({
+      settings: { ...initial, models_dir: "Z:/inaccessible-models" },
+      fast_llm_api_key: null,
+      strong_llm_api_key: null,
+      cloud_stt_api_key: null,
+    });
+
+    expect(saved?.models_dir).toBe("Z:/inaccessible-models");
+    expect(useSettingsStore.getState().settings?.models_dir).toBe("Z:/inaccessible-models");
+    expect(useSettingsStore.getState().error).toContain("permission denied");
   });
 });

@@ -177,18 +177,23 @@ impl McpServerPool {
         }
     }
 
-    /// Gracefully disconnects every registered server in the pool so stdio child processes are reaped.
+    /// Gracefully disconnects every registered server in the pool concurrently so stdio child
+    /// processes are reaped without one stalling server blocking the others.
     pub async fn disconnect_all(&self) {
         let entries: Vec<SharedEntry> = {
             let mut map = self.servers.write().await;
             map.drain().map(|(_, entry)| entry).collect()
         };
+        let mut tasks = tokio::task::JoinSet::new();
         for entry in entries {
-            let client = entry.lock().await.client.take();
-            if let Some(client) = client {
-                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
-            }
+            tasks.spawn(async move {
+                let client = entry.lock().await.client.take();
+                if let Some(client) = client {
+                    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
+                }
+            });
         }
+        while tasks.join_next().await.is_some() {}
     }
 
     /// Returns cached tools of one server, or of every server when `server_id` is `None`.
