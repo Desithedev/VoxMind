@@ -103,35 +103,29 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
             }],
         },
         ModelManifestEntry {
-            id: "moonshine-streaming-tiny-vi".to_string(),
-            display_name: "Moonshine Streaming Tiny Vietnamese".to_string(),
+            id: "whisper-small-vi".to_string(),
+            display_name: "Whisper Small Multilingual / Vietnamese (int8 ONNX)".to_string(),
             license: ModelLicense::Mit,
             is_opt_in_non_commercial: false,
-            // Note: Upstream `moonshine-ai/moonshine-streaming-tiny-vi` (MIT) does not yet have
-            // an official 2-graph `csukuangfj/sherpa-onnx` export; the community ONNX mirror ships
-            // a 5-graph incremental export (`frontend/encoder/adapter/cross_kv/decoder_kv` +
-            // `tokenizer.json`). Keep the 2-graph `sherpa-onnx` filenames here so manually
-            // exported 2-graph packages drop in cleanly, while MIT `whisper-large-v3-turbo-int8`
-            // and opt-in `moonshine-base-vi` (`csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized`)
-            // remain directly loadable by `sherpa-onnx`.
-            description: "MIT Vietnamese streaming/draft ASR (~34M params; requires 2-graph sherpa-onnx export — use Whisper Large-v3 Turbo or Opt-In Moonshine Base VI for ready-to-run local Vietnamese)"
-                .to_string(),
-            approx_size_bytes: 68_000_000,
-            source_repo: "moonshine-ai/moonshine-streaming-tiny-vi".to_string(),
+            description:
+                "Commercial-safe MIT multilingual ASR configured for Vietnamese via official sherpa-onnx"
+                    .to_string(),
+            approx_size_bytes: 265_000_000,
+            source_repo: "csukuangfj/sherpa-onnx-whisper-small".to_string(),
             files: vec![
                 ModelFileSpec {
-                    relative_path: "encoder_model.onnx".to_string(),
-                    download_url: "https://huggingface.co/Masterx/moonshine-streaming-tiny-vi-ONNX/resolve/main/encoder_int8.onnx".to_string(),
+                    relative_path: "encoder.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-encoder.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
-                    relative_path: "decoder_model_merged.onnx".to_string(),
-                    download_url: "https://huggingface.co/Masterx/moonshine-streaming-tiny-vi-ONNX/resolve/main/decoder_kv_int8.onnx".to_string(),
+                    relative_path: "decoder.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-decoder.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "tokens.txt".to_string(),
-                    download_url: "https://huggingface.co/Masterx/moonshine-streaming-tiny-vi-ONNX/resolve/main/tokenizer.json".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-tokens.txt".to_string(),
                     sha256: None,
                 },
             ],
@@ -264,11 +258,11 @@ pub fn required_model_ids_for_config(
     match language {
         LanguageMode::Vietnamese => match vi_pipeline {
             VietnameseLocalPipeline::MitMoonshineStreaming => {
-                vec!["silero-vad", "moonshine-streaming-tiny-vi"]
+                vec!["silero-vad", "whisper-small-vi"]
             }
             VietnameseLocalPipeline::MitMoonshinePlusWhisperTurbo => vec![
                 "silero-vad",
-                "moonshine-streaming-tiny-vi",
+                "whisper-small-vi",
                 "whisper-large-v3-turbo-int8",
             ],
             VietnameseLocalPipeline::OptInNonCommercialZipformerMoonshine => vec![

@@ -62,7 +62,7 @@ impl SherpaMoonshineV2Backend {
     ) -> Result<Self, SttError> {
         let encoder = require_file_string(encoder_path)?;
         let merged_decoder = require_file_string(merged_decoder_path)?;
-        let tokens = require_file_string(tokens_path)?;
+        let tokens = validate_sherpa_tokens_file(tokens_path)?;
 
         let mut config = OfflineRecognizerConfig::default();
         config.model_config.moonshine = OfflineMoonshineModelConfig {
@@ -172,7 +172,7 @@ impl SherpaWhisperBackend {
     ) -> Result<Self, SttError> {
         let encoder = require_file_string(encoder_path)?;
         let decoder = require_file_string(decoder_path)?;
-        let tokens = require_file_string(tokens_path)?;
+        let tokens = validate_sherpa_tokens_file(tokens_path)?;
 
         let mut config = OfflineRecognizerConfig::default();
         config.model_config.whisper = OfflineWhisperModelConfig {
@@ -270,7 +270,7 @@ impl SherpaZipformerStreamingBackend {
         let encoder = require_file_string(encoder_path)?;
         let decoder = require_file_string(decoder_path)?;
         let joiner = require_file_string(joiner_path)?;
-        let tokens = require_file_string(tokens_path)?;
+        let tokens = validate_sherpa_tokens_file(tokens_path)?;
 
         let mut config = OnlineRecognizerConfig::default();
         config.model_config.transducer = OnlineTransducerModelConfig {
@@ -414,6 +414,60 @@ pub(crate) fn require_file_string(path: &Path) -> Result<String, SttError> {
     Ok(path_str.to_owned())
 }
 
+/// Validates that `tokens.txt` is a `sherpa-onnx` line-oriented symbol table (`<symbol> <id>`)
+/// before passing it to C++ FFI, preventing `sherpa-onnx` from calling `exit(-1)` on incompatible
+/// formats such as HuggingFace `tokenizer.json`.
+pub(crate) fn validate_sherpa_tokens_file(path: &Path) -> Result<String, SttError> {
+    use std::io::Read as _;
+
+    let path_str = require_file_string(path)?;
+    let file = std::fs::File::open(path).map_err(|err| {
+        SttError::EngineInitFailed(format!(
+            "failed to open tokens file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mut prefix = Vec::with_capacity(4096);
+    file.take(4096).read_to_end(&mut prefix).map_err(|err| {
+        SttError::EngineInitFailed(format!(
+            "failed to read tokens file '{}': {err}",
+            path.display()
+        ))
+    })?;
+
+    let text = String::from_utf8_lossy(&prefix);
+    let no_bom = text.trim_start_matches('\u{feff}');
+    let trimmed_head = no_bom.trim_start();
+    if trimmed_head.starts_with('{') || trimmed_head.starts_with('[') {
+        return Err(SttError::EngineInitFailed(format!(
+            "incompatible tokens file '{}': appears to be HuggingFace JSON (tokenizer.json) \
+             instead of sherpa-onnx tokens.txt (<symbol> <id>)",
+            path.display()
+        )));
+    }
+
+    let first_line = no_bom
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| {
+            SttError::EngineInitFailed(format!(
+                "tokens file '{}' contains no token entries",
+                path.display()
+            ))
+        })?;
+    let valid_entry = first_line
+        .rsplit_once(|ch: char| ch.is_ascii_whitespace())
+        .is_some_and(|(_, id_str)| id_str.trim().parse::<u32>().is_ok());
+    if !valid_entry {
+        return Err(SttError::EngineInitFailed(format!(
+            "incompatible sherpa-onnx tokens.txt format in '{}': expected '<symbol> <integer_id>'",
+            path.display()
+        )));
+    }
+
+    Ok(path_str)
+}
+
 /// Returns the native `sherpa-onnx` library version string loaded from the shared library.
 #[must_use]
 pub fn sherpa_onnx_version() -> &'static str {
@@ -427,45 +481,5 @@ pub fn onnxruntime_version() -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn shared_sherpa_onnx_dll_loads_and_reports_version() {
-        let ver = sherpa_onnx::version();
-        let ort_ver = sherpa_onnx::onnxruntime_version();
-        assert!(!ver.is_empty());
-        assert!(!ort_ver.is_empty());
-    }
-
-    #[test]
-    fn moonshine_from_model_dir_accepts_both_onnx_and_ort_layouts() {
-        let dir = tempfile::tempdir().expect("tempdir");
-
-        // .ort layout (official csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized)
-        let ort_dir = dir.path().join("ort-model");
-        std::fs::create_dir_all(&ort_dir).expect("mkdir ort");
-        std::fs::write(ort_dir.join("encoder_model.ort"), b"stub-ort-enc").expect("write enc");
-        std::fs::write(ort_dir.join("decoder_model_merged.ort"), b"stub-ort-dec")
-            .expect("write dec");
-        std::fs::write(ort_dir.join("tokens.txt"), b"a 0\n").expect("write tokens");
-
-        // Must find the .ort artifacts and reach sherpa-onnx init (EngineInitFailed on stub bytes,
-        // NOT ModelFileMissing).
-        let err = super::SherpaMoonshineV2Backend::from_model_dir(&ort_dir, "moonshine-base-vi", 1)
-            .unwrap_err();
-        assert!(
-            matches!(err, super::SttError::EngineInitFailed(_)),
-            "expected EngineInitFailed after locating .ort files, got {err:?}"
-        );
-
-        // Missing artifacts must still report ModelFileMissing.
-        let empty_dir = dir.path().join("empty-model");
-        std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
-        let miss =
-            super::SherpaMoonshineV2Backend::from_model_dir(&empty_dir, "moonshine-base-vi", 1)
-                .unwrap_err();
-        assert!(
-            matches!(miss, super::SttError::ModelFileMissing { .. }),
-            "expected ModelFileMissing for empty dir, got {miss:?}"
-        );
-    }
-}
+#[path = "backend_tests.rs"]
+mod tests;

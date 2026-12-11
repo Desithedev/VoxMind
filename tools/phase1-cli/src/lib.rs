@@ -551,7 +551,7 @@ mod tests {
     fn manifest_table_contains_mit_and_non_commercial_sections_without_middle_dot() {
         let table = format_manifest_table();
         assert!(table.contains("DEFAULT COMMERCIAL-SAFE (MIT)"));
-        assert!(table.contains("moonshine-streaming-tiny-vi"));
+        assert!(table.contains("whisper-small-vi"));
         assert!(table.contains("OPT-IN NON-COMMERCIAL"));
         assert!(table.contains("NON-COMMERCIAL"));
         assert!(!table.contains('\u{00B7}'));

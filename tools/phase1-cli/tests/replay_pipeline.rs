@@ -19,7 +19,7 @@ fn test_cli_manifest_command_prints_mit_defaults_and_optin_warnings() {
         .expect("run cli manifest");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("moonshine-streaming-tiny-vi"));
+    assert!(stdout.contains("whisper-small-vi"));
     assert!(stdout.contains("MIT"));
     assert!(stdout.contains("NON-COMMERCIAL"));
 }

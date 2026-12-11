@@ -559,15 +559,15 @@ describe("<App /> UI integration", () => {
         file_hashes: {},
       },
       {
-        id: "moonshine-streaming-tiny-vi",
-        display_name: "Moonshine Streaming Tiny Vietnamese",
+        id: "whisper-small-vi",
+        display_name: "Whisper Small Multilingual / Vietnamese (int8 ONNX)",
         license: "mit",
         is_non_commercial: false,
-        description: "MIT Vietnamese streaming ASR",
-        approx_size_bytes: 68_000_000,
-        source_repo: "moonshine-ai/moonshine-streaming-tiny-vi",
+        description: "MIT Vietnamese ASR via official sherpa-onnx",
+        approx_size_bytes: 265_000_000,
+        source_repo: "csukuangfj/sherpa-onnx-whisper-small",
         installed: false,
-        missing_files: ["encoder_model.onnx", "decoder_model_merged.onnx", "tokens.txt"],
+        missing_files: ["encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"],
         installed_bytes: 0,
         verified_sha256: false,
         file_hashes: {},
@@ -679,7 +679,7 @@ describe("<App /> UI integration", () => {
 
     // 1. PreCallView detects missing Local model & Cloud WS readiness.
     await screen.findByText("Thiếu mô hình Local");
-    expect(screen.getByText(/Moonshine Streaming Tiny Vietnamese/i)).toBeTruthy();
+    expect(screen.getByText(/Whisper Small Multilingual \/ Vietnamese/i)).toBeTruthy();
 
     const sttSelect = screen.getByLabelText("Chế độ STT");
     fireEvent.change(sttSelect, { target: { value: "cloud_ws" } });
@@ -710,23 +710,23 @@ describe("<App /> UI integration", () => {
 
     // 4. Multi-file download progress & Cancel Download button.
     const downloadBtns = screen.getAllByRole("button", { name: "Tải & xác thực SHA256" });
-    fireEvent.click(downloadBtns[1]); // moonshine-streaming-tiny-vi
+    fireEvent.click(downloadBtns[1]); // whisper-small-vi
     await events.modelDownloadProgressEvent.emit({
-      model_id: "moonshine-streaming-tiny-vi",
-      file_name: "decoder_model_merged.onnx",
+      model_id: "whisper-small-vi",
+      file_name: "decoder.int8.onnx",
       file_index: 2,
       file_count: 3,
       downloaded_bytes: 12_000_000,
       total_bytes: 24_000_000,
       overall_downloaded_bytes: 36_000_000,
-      overall_total_bytes: 68_000_000,
+      overall_total_bytes: 265_000_000,
       completed: false,
       error: null,
     });
-    await screen.findByText(/Tệp 2\/3: decoder_model_merged\.onnx/i);
-    fireEvent.click(screen.getByRole("button", { name: "Hủy tải moonshine-streaming-tiny-vi" }));
+    await screen.findByText(/Tệp 2\/3: decoder\.int8\.onnx/i);
+    fireEvent.click(screen.getByRole("button", { name: "Hủy tải whisper-small-vi" }));
     await waitFor(() => {
-      expect(cancelledIds).toEqual(["moonshine-streaming-tiny-vi"]);
+      expect(cancelledIds).toEqual(["whisper-small-vi"]);
     });
 
     // 5. Non-commercial license checkbox gate unlocks opt-in download.

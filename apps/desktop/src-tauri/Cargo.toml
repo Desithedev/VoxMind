@@ -15,6 +15,11 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# Enabled by `tauri build` (and release verification) to embed `../dist` via Tauri custom protocol
+# instead of pointing the WebView at `devUrl` (`http://localhost:1420`).
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 async-trait = "0.1"
 audio-capture = { path = "../../../crates/audio-capture" }

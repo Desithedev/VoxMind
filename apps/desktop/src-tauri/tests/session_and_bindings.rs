@@ -2275,22 +2275,19 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
     let paths = AppPaths::from_root(dir.path());
 
     let mut served_files = BTreeMap::new();
-    // MIT multi-file model: moonshine-streaming-tiny-vi (3 files)
-    let enc_bytes = b"mock-moonshine-encoder-onnx-weights-v1".to_vec();
-    let dec_bytes = b"mock-moonshine-decoder-onnx-weights-v1".to_vec();
-    let tok_bytes = b"mock-moonshine-tokens-txt-v1".to_vec();
+    // MIT multi-file model: whisper-small-vi (3 files)
+    let enc_bytes = b"mock-whisper-encoder-onnx-weights-v1".to_vec();
+    let dec_bytes = b"mock-whisper-decoder-onnx-weights-v1".to_vec();
+    let tok_bytes = b"mock-whisper-tokens-txt-v1".to_vec();
     served_files.insert(
-        "/moonshine-streaming-tiny-vi/encoder_model.onnx".to_owned(),
+        "/whisper-small-vi/encoder.int8.onnx".to_owned(),
         enc_bytes.clone(),
     );
     served_files.insert(
-        "/moonshine-streaming-tiny-vi/decoder_model_merged.onnx".to_owned(),
+        "/whisper-small-vi/decoder.int8.onnx".to_owned(),
         dec_bytes.clone(),
     );
-    served_files.insert(
-        "/moonshine-streaming-tiny-vi/tokens.txt".to_owned(),
-        tok_bytes.clone(),
-    );
+    served_files.insert("/whisper-small-vi/tokens.txt".to_owned(), tok_bytes.clone());
 
     // Non-commercial opt-in model: zipformer-30m-rnnt-streaming-6000h (4 files)
     served_files.insert(
@@ -2366,7 +2363,7 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
 
     // 2. MIT multi-file download emits multi-file ModelDownloadProgressEvent and verifies SHA-256.
     let downloaded = manager
-        .download_model("moonshine-streaming-tiny-vi")
+        .download_model("whisper-small-vi")
         .await
         .expect("download MIT model");
     assert!(downloaded.installed);
@@ -2379,14 +2376,14 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
     assert_eq!(
         downloaded
             .file_hashes
-            .get("encoder_model.onnx")
+            .get("encoder.int8.onnx")
             .map(String::as_str),
         Some(compute_sha256_hex(&enc_bytes).as_str())
     );
     assert_eq!(
         downloaded
             .file_hashes
-            .get("decoder_model_merged.onnx")
+            .get("decoder.int8.onnx")
             .map(String::as_str),
         Some(compute_sha256_hex(&dec_bytes).as_str())
     );
@@ -2399,9 +2396,7 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
         .snapshot()
         .into_iter()
         .filter_map(|ev| match ev {
-            SessionRuntimeEvent::ModelDownloadProgress(p)
-                if p.model_id == "moonshine-streaming-tiny-vi" =>
-            {
+            SessionRuntimeEvent::ModelDownloadProgress(p) if p.model_id == "whisper-small-vi" => {
                 Some(p)
             }
             _ => None,
@@ -2425,7 +2420,7 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
 
     // 3. Explicit verify_model returns verified SHA-256 digests and installed_bytes.
     let verified = manager
-        .verify_model("moonshine-streaming-tiny-vi")
+        .verify_model("whisper-small-vi")
         .await
         .expect("verify model");
     assert!(verified.installed);
@@ -2434,17 +2429,14 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
 
     // 4. delete_model removes directory safely and reports installed: false.
     let after_delete = manager
-        .delete_model("moonshine-streaming-tiny-vi")
+        .delete_model("whisper-small-vi")
         .await
         .expect("delete model");
     assert!(!after_delete.installed);
     assert_eq!(after_delete.installed_bytes, 0);
     assert!(!after_delete.verified_sha256);
     assert_eq!(after_delete.missing_files.len(), 3);
-    assert!(!paths
-        .models_dir
-        .join("moonshine-streaming-tiny-vi")
-        .exists());
+    assert!(!paths.models_dir.join("whisper-small-vi").exists());
 
     // 5. Cooperative cancel_model_download aborts in-flight slow download cleanly without leaving .download.tmp.
     let mgr_for_cancel = Arc::clone(&manager);

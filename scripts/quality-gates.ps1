@@ -106,17 +106,35 @@ try {
     cargo test --workspace
     if ($LASTEXITCODE -ne 0) { Fail-Gate "cargo test --workspace failed" }
 
-    # Gate 8: Workspace Rust tests (release, unless skipped)
+    # Gate 8: Frontend TypeScript, Vitest, and Vite Build (runs before release Rust check so `apps/desktop/dist` is fresh)
+    Write-GateHeader "8. Frontend Typecheck, Vitest & Build"
+    pnpm --dir apps/desktop exec tsc --noEmit
+    if ($LASTEXITCODE -ne 0) { Fail-Gate "tsc --noEmit failed" }
+    pnpm --dir apps/desktop test
+    if ($LASTEXITCODE -ne 0) { Fail-Gate "vitest failed" }
+    pnpm --dir apps/desktop build
+    if ($LASTEXITCODE -ne 0) { Fail-Gate "vite build failed" }
+
+    # Gate 9: Workspace Rust tests (release with desktop `custom-protocol` so `target/release/call-agent-desktop.exe`
+    # stays a production embedded-frontend binary instead of falling back to `localhost:1420`)
     if (-not $SkipRelease) {
-        Write-GateHeader "8. Rust Tests (Release)"
-        cargo test --workspace --release
+        Write-GateHeader "9. Rust Tests (Release + Embedded Frontend)"
+        cargo test --workspace --release --features call-agent-desktop/custom-protocol
         if ($LASTEXITCODE -ne 0) { Fail-Gate "cargo test --workspace --release failed" }
+
+        $releaseExe = Join-Path $RepoRoot "target\release\call-agent-desktop.exe"
+        if (Test-Path -LiteralPath $releaseExe) {
+            $exeText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($releaseExe))
+            if (-not $exeText.Contains("/assets/index-")) {
+                Fail-Gate "target/release/call-agent-desktop.exe is missing embedded frontend assets (/assets/index-); custom-protocol was not active"
+            }
+        }
     } else {
-        Write-Host "SKIPPED: Gate 8 (Release tests) via -SkipRelease" -ForegroundColor Yellow
+        Write-Host "SKIPPED: Gate 9 (Release tests) via -SkipRelease" -ForegroundColor Yellow
     }
 
-    # Gate 9: License compliance (zero GPL/AGPL/LGPL runtime deps)
-    Write-GateHeader "9. License Compliance (Zero Copyleft Runtime Deps)"
+    # Gate 10: License compliance (zero GPL/AGPL/LGPL runtime deps)
+    Write-GateHeader "10. License Compliance (Zero Copyleft Runtime Deps)"
     $treeOut = cargo tree -e normal --workspace --format "{p} ({l})"
     if ($LASTEXITCODE -ne 0) { Fail-Gate "cargo tree failed" }
     $copyleft = $treeOut | Where-Object { $_ -match '\b(A?GPL|LGPL)\b' }
@@ -124,15 +142,6 @@ try {
         Fail-Gate ("Copyleft runtime dependencies detected:`n  - " + ($copyleft -join "`n  - "))
     }
     Write-Host "OK: Zero copyleft runtime dependencies." -ForegroundColor Green
-
-    # Gate 10: Frontend TypeScript, Vitest, and Vite Build
-    Write-GateHeader "10. Frontend Typecheck, Vitest & Build"
-    pnpm --dir apps/desktop exec tsc --noEmit
-    if ($LASTEXITCODE -ne 0) { Fail-Gate "tsc --noEmit failed" }
-    pnpm --dir apps/desktop test
-    if ($LASTEXITCODE -ne 0) { Fail-Gate "vitest failed" }
-    pnpm --dir apps/desktop build
-    if ($LASTEXITCODE -ne 0) { Fail-Gate "vite build failed" }
 
     Write-Host ""
     Write-Host "ALL QUALITY GATES PASSED!" -ForegroundColor Green

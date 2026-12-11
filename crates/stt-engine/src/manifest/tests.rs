@@ -27,7 +27,7 @@ fn default_manifest_separates_mit_and_opt_in_entries() {
         mit_ids,
         vec![
             "silero-vad",
-            "moonshine-streaming-tiny-vi",
+            "whisper-small-vi",
             "whisper-small-en",
             "whisper-large-v3-turbo-int8"
         ]
@@ -113,7 +113,7 @@ fn manifest_urls_and_required_model_ids_match_pipelines() {
             LanguageMode::Vietnamese,
             VietnameseLocalPipeline::MitMoonshineStreaming
         ),
-        vec!["silero-vad", "moonshine-streaming-tiny-vi"]
+        vec!["silero-vad", "whisper-small-vi"]
     );
     assert_eq!(
         required_model_ids_for_config(
@@ -122,7 +122,7 @@ fn manifest_urls_and_required_model_ids_match_pipelines() {
         ),
         vec![
             "silero-vad",
-            "moonshine-streaming-tiny-vi",
+            "whisper-small-vi",
             "whisper-large-v3-turbo-int8"
         ]
     );

@@ -51,34 +51,28 @@ pub(super) fn load_backends_from_config(cfg: &SttSessionConfig) -> Result<Backen
     match cfg.language {
         LanguageMode::Vietnamese => match cfg.vi_pipeline {
             VietnameseLocalPipeline::MitMoonshineStreaming => {
-                let dir = validate_manifest_model(
-                    "moonshine-streaming-tiny-vi",
-                    &cfg.models_dir,
-                    accepted,
-                )?;
+                let dir = validate_manifest_model("whisper-small-vi", &cfg.models_dir, accepted)?;
                 let pass1: Arc<dyn LocalAsrBackend> =
-                    Arc::new(SherpaMoonshineV2Backend::from_model_dir(
+                    Arc::new(SherpaWhisperBackend::from_model_dir(
                         &dir,
-                        "moonshine-streaming-vi",
+                        "vi",
+                        "whisper-small-vi",
                         DEFAULT_NUM_THREADS,
                     )?);
                 Ok(BackendPair { pass1, pass2: None })
             }
             VietnameseLocalPipeline::MitMoonshinePlusWhisperTurbo => {
-                let dir1 = validate_manifest_model(
-                    "moonshine-streaming-tiny-vi",
-                    &cfg.models_dir,
-                    accepted,
-                )?;
+                let dir1 = validate_manifest_model("whisper-small-vi", &cfg.models_dir, accepted)?;
                 let dir2 = validate_manifest_model(
                     "whisper-large-v3-turbo-int8",
                     &cfg.models_dir,
                     accepted,
                 )?;
                 let pass1: Arc<dyn LocalAsrBackend> =
-                    Arc::new(SherpaMoonshineV2Backend::from_model_dir(
+                    Arc::new(SherpaWhisperBackend::from_model_dir(
                         &dir1,
-                        "moonshine-streaming-vi",
+                        "vi",
+                        "whisper-small-vi",
                         DEFAULT_NUM_THREADS,
                     )?);
                 let pass2: Arc<dyn LocalAsrBackend> = Arc::new(

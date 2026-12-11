@@ -133,7 +133,7 @@ fn test_missing_model_file_returns_typed_error() {
     assert!(matches!(err, SttError::ModelFileMissing { .. }));
     assert!(default_model_manifest()
         .iter()
-        .any(|m| m.id == "moonshine-streaming-tiny-vi" && m.license == ModelLicense::Mit));
+        .any(|m| m.id == "whisper-small-vi" && m.license == ModelLicense::Mit));
 }
 
 #[tokio::test]
