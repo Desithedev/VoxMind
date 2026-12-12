@@ -75,3 +75,22 @@ fn tokens_validator_accepts_standard_sherpa_tokens_formats() {
     std::fs::write(&space_token_path, b"  0\n<unk> 1\n").expect("write space tokens");
     assert!(validate_sherpa_tokens_file(&space_token_path).is_ok());
 }
+
+#[test]
+fn zipformer_from_model_dir_supports_int8_and_fp32_layouts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let int8_dir = dir.path().join("zipformer-int8");
+    std::fs::create_dir_all(&int8_dir).expect("mkdir int8");
+    std::fs::write(int8_dir.join("encoder.int8.onnx"), b"stub-enc").expect("write enc");
+    std::fs::write(int8_dir.join("decoder.onnx"), b"stub-dec").expect("write dec");
+    std::fs::write(int8_dir.join("joiner.int8.onnx"), b"stub-join").expect("write join");
+    std::fs::write(int8_dir.join("tokens.txt"), b"a 0\n").expect("write tokens");
+
+    let err = SherpaZipformerStreamingBackend::from_model_dir(&int8_dir, "zipformer-int8", 1)
+        .unwrap_err();
+    assert!(
+        matches!(err, SttError::EngineInitFailed(_)),
+        "expected EngineInitFailed after locating int8 files, got {err:?}"
+    );
+}

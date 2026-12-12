@@ -39,7 +39,7 @@ mod tests {
         assert_eq!(LanguageMode::default(), LanguageMode::Vietnamese);
         assert_eq!(
             VietnameseLocalPipeline::default(),
-            VietnameseLocalPipeline::MitMoonshineStreaming
+            VietnameseLocalPipeline::MoonshineBaseVi
         );
         assert_eq!(SessionState::default(), SessionState::Idle);
 

@@ -1,15 +1,22 @@
 //! Local ASR backend abstraction and `sherpa-onnx` engine wrappers.
 
+#[path = "backend_io.rs"]
+mod io;
+
 use std::fmt;
 use std::path::Path;
 
 use sherpa_onnx::{
     OfflineMoonshineModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
-    OfflineWhisperModelConfig, OnlineRecognizer, OnlineRecognizerConfig,
-    OnlineTransducerModelConfig,
+    OfflineTransducerModelConfig, OfflineWhisperModelConfig, OnlineRecognizer,
+    OnlineRecognizerConfig, OnlineTransducerModelConfig,
 };
 
 use crate::error::SttError;
+
+#[cfg(test)]
+pub(crate) use io::validate_sherpa_tokens_file;
+pub(crate) use io::{require_file_string, with_sanitized_waveform};
 
 /// Shared, thread-safe local ASR inference backend.
 ///
@@ -62,7 +69,7 @@ impl SherpaMoonshineV2Backend {
     ) -> Result<Self, SttError> {
         let encoder = require_file_string(encoder_path)?;
         let merged_decoder = require_file_string(merged_decoder_path)?;
-        let tokens = validate_sherpa_tokens_file(tokens_path)?;
+        let tokens = io::validate_sherpa_tokens_file(tokens_path)?;
 
         let mut config = OfflineRecognizerConfig::default();
         config.model_config.moonshine = OfflineMoonshineModelConfig {
@@ -100,8 +107,8 @@ impl SherpaMoonshineV2Backend {
         engine_name: &'static str,
         num_threads: i32,
     ) -> Result<Self, SttError> {
-        let encoder_path = resolve_moonshine_artifact(model_dir, "encoder_model");
-        let decoder_path = resolve_moonshine_artifact(model_dir, "decoder_model_merged");
+        let encoder_path = io::resolve_moonshine_artifact(model_dir, "encoder_model");
+        let decoder_path = io::resolve_moonshine_artifact(model_dir, "decoder_model_merged");
         Self::new(
             &encoder_path,
             &decoder_path,
@@ -110,18 +117,6 @@ impl SherpaMoonshineV2Backend {
             num_threads,
         )
     }
-}
-
-fn resolve_moonshine_artifact(model_dir: &Path, stem: &str) -> std::path::PathBuf {
-    let onnx = model_dir.join(format!("{stem}.onnx"));
-    if onnx.is_file() {
-        return onnx;
-    }
-    let ort = model_dir.join(format!("{stem}.ort"));
-    if ort.is_file() {
-        return ort;
-    }
-    onnx
 }
 
 impl LocalAsrBackend for SherpaMoonshineV2Backend {
@@ -172,7 +167,7 @@ impl SherpaWhisperBackend {
     ) -> Result<Self, SttError> {
         let encoder = require_file_string(encoder_path)?;
         let decoder = require_file_string(decoder_path)?;
-        let tokens = validate_sherpa_tokens_file(tokens_path)?;
+        let tokens = io::validate_sherpa_tokens_file(tokens_path)?;
 
         let mut config = OfflineRecognizerConfig::default();
         config.model_config.whisper = OfflineWhisperModelConfig {
@@ -237,9 +232,18 @@ impl LocalAsrBackend for SherpaWhisperBackend {
     }
 }
 
-/// Opt-in non-commercial Zipformer RNNT streaming transducer backend powered by `sherpa-onnx`.
+enum ZipformerRecognizer {
+    Online(OnlineRecognizer),
+    Offline(OfflineRecognizer),
+}
+
+/// Opt-in non-commercial Zipformer RNNT transducer backend powered by `sherpa-onnx`.
+///
+/// Automatically selects `OnlineRecognizer` when the ONNX encoder contains streaming
+/// `encoder_dims` metadata, or `OfflineRecognizer` (`OfflineTransducerModelConfig`) for
+/// non-streaming Zipformer-30M-6000h exports.
 pub struct SherpaZipformerStreamingBackend {
-    recognizer: OnlineRecognizer,
+    recognizer: ZipformerRecognizer,
     engine_name: &'static str,
 }
 
@@ -252,7 +256,7 @@ impl fmt::Debug for SherpaZipformerStreamingBackend {
 }
 
 impl SherpaZipformerStreamingBackend {
-    /// Creates an online Zipformer RNNT recognizer from explicit transducer paths.
+    /// Creates a Zipformer RNNT recognizer from explicit transducer paths.
     ///
     /// # Errors
     ///
@@ -270,26 +274,48 @@ impl SherpaZipformerStreamingBackend {
         let encoder = require_file_string(encoder_path)?;
         let decoder = require_file_string(decoder_path)?;
         let joiner = require_file_string(joiner_path)?;
-        let tokens = validate_sherpa_tokens_file(tokens_path)?;
+        let tokens = io::validate_sherpa_tokens_file(tokens_path)?;
 
-        let mut config = OnlineRecognizerConfig::default();
-        config.model_config.transducer = OnlineTransducerModelConfig {
-            encoder: Some(encoder),
-            decoder: Some(decoder),
-            joiner: Some(joiner),
+        let recognizer = if io::encoder_has_streaming_metadata(encoder_path) {
+            let mut config = OnlineRecognizerConfig::default();
+            config.model_config.transducer = OnlineTransducerModelConfig {
+                encoder: Some(encoder),
+                decoder: Some(decoder),
+                joiner: Some(joiner),
+            };
+            config.model_config.tokens = Some(tokens);
+            config.model_config.num_threads = num_threads.max(1);
+            config.model_config.provider = Some("cpu".to_string());
+            config.decoding_method = Some("greedy_search".to_string());
+            config.enable_endpoint = true;
+
+            let online = OnlineRecognizer::create(&config).ok_or_else(|| {
+                SttError::EngineInitFailed(format!(
+                    "failed to create Zipformer streaming recognizer ({engine_name}) from {}",
+                    encoder_path.display()
+                ))
+            })?;
+            ZipformerRecognizer::Online(online)
+        } else {
+            let mut config = OfflineRecognizerConfig::default();
+            config.model_config.transducer = OfflineTransducerModelConfig {
+                encoder: Some(encoder),
+                decoder: Some(decoder),
+                joiner: Some(joiner),
+            };
+            config.model_config.tokens = Some(tokens);
+            config.model_config.num_threads = num_threads.max(1);
+            config.model_config.provider = Some("cpu".to_string());
+            config.decoding_method = Some("greedy_search".to_string());
+
+            let offline = OfflineRecognizer::create(&config).ok_or_else(|| {
+                SttError::EngineInitFailed(format!(
+                    "failed to create Zipformer offline recognizer ({engine_name}) from {}",
+                    encoder_path.display()
+                ))
+            })?;
+            ZipformerRecognizer::Offline(offline)
         };
-        config.model_config.tokens = Some(tokens);
-        config.model_config.num_threads = num_threads.max(1);
-        config.model_config.provider = Some("cpu".to_string());
-        config.decoding_method = Some("greedy_search".to_string());
-        config.enable_endpoint = true;
-
-        let recognizer = OnlineRecognizer::create(&config).ok_or_else(|| {
-            SttError::EngineInitFailed(format!(
-                "failed to create Zipformer streaming recognizer ({engine_name}) from {}",
-                encoder_path.display()
-            ))
-        })?;
 
         Ok(Self {
             recognizer,
@@ -297,8 +323,9 @@ impl SherpaZipformerStreamingBackend {
         })
     }
 
-    /// Creates an online Zipformer RNNT recognizer from a directory containing
-    /// `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, and `tokens.txt`.
+    /// Creates a Zipformer RNNT recognizer from a directory containing
+    /// `encoder.int8.onnx` (or `encoder.onnx`), `decoder.int8.onnx` (or `decoder.onnx`),
+    /// `joiner.int8.onnx` (or `joiner.onnx`), and `tokens.txt`.
     ///
     /// # Errors
     ///
@@ -308,10 +335,13 @@ impl SherpaZipformerStreamingBackend {
         engine_name: &'static str,
         num_threads: i32,
     ) -> Result<Self, SttError> {
+        let encoder = io::resolve_quantized_onnx_artifact(model_dir, "encoder");
+        let decoder = io::resolve_quantized_onnx_artifact(model_dir, "decoder");
+        let joiner = io::resolve_quantized_onnx_artifact(model_dir, "joiner");
         Self::new(
-            &model_dir.join("encoder.onnx"),
-            &model_dir.join("decoder.onnx"),
-            &model_dir.join("joiner.onnx"),
+            &encoder,
+            &decoder,
+            &joiner,
             &model_dir.join("tokens.txt"),
             engine_name,
             num_threads,
@@ -329,26 +359,33 @@ impl LocalAsrBackend for SherpaZipformerStreamingBackend {
         samples_16khz: &[f32],
         _language_hint: Option<&str>,
     ) -> Result<String, SttError> {
-        if samples_16khz.is_empty() {
-            return Ok(String::new());
+        match &self.recognizer {
+            ZipformerRecognizer::Online(recognizer) => {
+                if samples_16khz.is_empty() {
+                    return Ok(String::new());
+                }
+                if samples_16khz.len() > i32::MAX as usize {
+                    return Err(SttError::DecodeFailed(
+                        "audio buffer exceeds sherpa-onnx FFI sample limit".to_string(),
+                    ));
+                }
+                let stream = recognizer.create_stream();
+                with_sanitized_waveform(samples_16khz, |clean| {
+                    stream.accept_waveform(16_000, clean);
+                });
+                stream.input_finished();
+                while recognizer.is_ready(&stream) {
+                    recognizer.decode(&stream);
+                }
+                let result = recognizer.get_result(&stream).ok_or_else(|| {
+                    SttError::DecodeFailed("online recognizer returned no result".to_string())
+                })?;
+                Ok(result.text.trim().to_string())
+            }
+            ZipformerRecognizer::Offline(recognizer) => {
+                decode_offline_recognizer(recognizer, samples_16khz)
+            }
         }
-        if samples_16khz.len() > i32::MAX as usize {
-            return Err(SttError::DecodeFailed(
-                "audio buffer exceeds sherpa-onnx FFI sample limit".to_string(),
-            ));
-        }
-        let stream = self.recognizer.create_stream();
-        with_sanitized_waveform(samples_16khz, |clean| {
-            stream.accept_waveform(16_000, clean);
-        });
-        stream.input_finished();
-        while self.recognizer.is_ready(&stream) {
-            self.recognizer.decode(&stream);
-        }
-        let result = self.recognizer.get_result(&stream).ok_or_else(|| {
-            SttError::DecodeFailed("online recognizer returned no result".to_string())
-        })?;
-        Ok(result.text.trim().to_string())
     }
 }
 
@@ -373,99 +410,6 @@ fn decode_offline_recognizer(
         SttError::DecodeFailed("offline recognizer returned no result".to_string())
     })?;
     Ok(result.text.trim().to_string())
-}
-
-pub(crate) fn with_sanitized_waveform<R>(samples: &[f32], f: impl FnOnce(&[f32]) -> R) -> R {
-    if samples.iter().all(|s| s.is_finite()) {
-        f(samples)
-    } else {
-        let sanitized: Vec<f32> = samples
-            .iter()
-            .map(|&s| if s.is_finite() { s } else { 0.0 })
-            .collect();
-        f(&sanitized)
-    }
-}
-
-pub(crate) fn require_file_string(path: &Path) -> Result<String, SttError> {
-    let path_str = path.to_str().ok_or_else(|| SttError::InvalidModelPath {
-        path: path.to_path_buf(),
-        reason: "model path is not valid UTF-8".to_string(),
-    })?;
-    if path_str.contains('\0') {
-        return Err(SttError::InvalidModelPath {
-            path: path.to_path_buf(),
-            reason: "model path contains interior NUL byte".to_string(),
-        });
-    }
-    if !path.is_file() {
-        return Err(SttError::ModelFileMissing {
-            path: path.to_path_buf(),
-        });
-    }
-    let metadata = std::fs::metadata(path).map_err(|_| SttError::ModelFileMissing {
-        path: path.to_path_buf(),
-    })?;
-    if metadata.len() == 0 {
-        return Err(SttError::ModelFileEmpty {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(path_str.to_owned())
-}
-
-/// Validates that `tokens.txt` is a `sherpa-onnx` line-oriented symbol table (`<symbol> <id>`)
-/// before passing it to C++ FFI, preventing `sherpa-onnx` from calling `exit(-1)` on incompatible
-/// formats such as HuggingFace `tokenizer.json`.
-pub(crate) fn validate_sherpa_tokens_file(path: &Path) -> Result<String, SttError> {
-    use std::io::Read as _;
-
-    let path_str = require_file_string(path)?;
-    let file = std::fs::File::open(path).map_err(|err| {
-        SttError::EngineInitFailed(format!(
-            "failed to open tokens file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    let mut prefix = Vec::with_capacity(4096);
-    file.take(4096).read_to_end(&mut prefix).map_err(|err| {
-        SttError::EngineInitFailed(format!(
-            "failed to read tokens file '{}': {err}",
-            path.display()
-        ))
-    })?;
-
-    let text = String::from_utf8_lossy(&prefix);
-    let no_bom = text.trim_start_matches('\u{feff}');
-    let trimmed_head = no_bom.trim_start();
-    if trimmed_head.starts_with('{') || trimmed_head.starts_with('[') {
-        return Err(SttError::EngineInitFailed(format!(
-            "incompatible tokens file '{}': appears to be HuggingFace JSON (tokenizer.json) \
-             instead of sherpa-onnx tokens.txt (<symbol> <id>)",
-            path.display()
-        )));
-    }
-
-    let first_line = no_bom
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .ok_or_else(|| {
-            SttError::EngineInitFailed(format!(
-                "tokens file '{}' contains no token entries",
-                path.display()
-            ))
-        })?;
-    let valid_entry = first_line
-        .rsplit_once(|ch: char| ch.is_ascii_whitespace())
-        .is_some_and(|(_, id_str)| id_str.trim().parse::<u32>().is_ok());
-    if !valid_entry {
-        return Err(SttError::EngineInitFailed(format!(
-            "incompatible sherpa-onnx tokens.txt format in '{}': expected '<symbol> <integer_id>'",
-            path.display()
-        )));
-    }
-
-    Ok(path_str)
 }
 
 /// Returns the native `sherpa-onnx` library version string loaded from the shared library.

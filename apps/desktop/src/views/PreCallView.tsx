@@ -49,7 +49,7 @@ export function PreCallView() {
     settings?.language_mode ?? "vietnamese",
   );
   const [viPipeline, setViPipeline] = useState<VietnameseLocalPipeline>(
-    settings?.vi_pipeline ?? "mit_moonshine_streaming",
+    settings?.vi_pipeline ?? "moonshine_base_vi",
   );
   const [inputDeviceId, setInputDeviceId] = useState<string>(
     settings?.selected_input_device_id ?? "",
@@ -114,7 +114,8 @@ export function PreCallView() {
   const recoveredMeetings = session?.recovered_meetings ?? [];
   const needsLicenseAccept =
     sttMode === "local" &&
-    viPipeline === "opt_in_non_commercial_zipformer_moonshine" &&
+    (viPipeline === "zipformer_vi_streaming" ||
+      viPipeline === "opt_in_non_commercial_zipformer_moonshine") &&
     !settings?.non_commercial_license_accepted;
 
   const requiredLocalIds = requiredModelIdsForConfig(languageMode, viPipeline);
@@ -125,14 +126,14 @@ export function PreCallView() {
       id,
       name: modelById.get(id)?.display_name ?? id,
       isNonCommercial:
-        modelById.get(id)?.is_non_commercial ??
-        (id === "zipformer-30m-rnnt-streaming-6000h" || id === "moonshine-base-vi"),
+        modelById.get(id)?.is_non_commercial ?? id === "zipformer-30m-rnnt-streaming-6000h",
     }));
   const localModelsReady = missingLocalModels.length === 0;
   const hasCloudApiKey = Boolean(settings?.has_cloud_stt_api_key);
   const openModelManager = () => {
     const needsNonCommercialTab =
       missingLocalModels.some((m) => m.isNonCommercial) ||
+      viPipeline === "zipformer_vi_streaming" ||
       viPipeline === "opt_in_non_commercial_zipformer_moonshine";
     setActiveModelTab(needsNonCommercialTab ? "non_commercial" : "mit");
     setRoute("settings");
@@ -394,14 +395,20 @@ export function PreCallView() {
                 disabled={sttMode !== "local"}
                 onChange={(ev) => setViPipeline(ev.target.value as VietnameseLocalPipeline)}
               >
-                <option value="mit_moonshine_streaming">
-                  MIT Moonshine Streaming (Thương mại)
+                <option value="moonshine_base_vi">
+                  Mặc định: Moonshine Base (Vietnamese)
                 </option>
-                <option value="mit_moonshine_plus_whisper_turbo">
-                  MIT 2-Pass (Moonshine + Whisper Turbo)
+                <option value="zipformer_vi_streaming">
+                  Streaming realtime: Zipformer Vietnamese (6000h)
                 </option>
                 <option value="opt_in_non_commercial_zipformer_moonshine">
-                  Opt-In Phi thương mại (Zipformer)
+                  2-Pass Tiếng Việt: Zipformer + Moonshine Base
+                </option>
+                <option value="mit_moonshine_streaming">
+                  MIT: Whisper Small (Tiếng Việt)
+                </option>
+                <option value="mit_moonshine_plus_whisper_turbo">
+                  MIT 2-Pass: Whisper Small + Whisper Turbo
                 </option>
               </select>
             </label>

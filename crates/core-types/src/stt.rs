@@ -42,16 +42,20 @@ pub enum LanguageMode {
     Bilingual,
 }
 
-/// Local Vietnamese ASR pipeline choice, separating MIT defaults from opt-in non-commercial models.
+/// Local Vietnamese ASR pipeline choice, with Moonshine Base Vietnamese as default and Zipformer streaming opt-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum VietnameseLocalPipeline {
-    /// Commercial-safe MIT default using streaming Moonshine Tiny Vietnamese.
+    /// Default native local Vietnamese pipeline using quantized Moonshine Base Vietnamese.
     #[default]
+    MoonshineBaseVi,
+    /// Opt-in realtime streaming Vietnamese transducer (`Zipformer-30M-RNNT-Streaming-6000h`, CC-BY-NC-ND-4.0).
+    ZipformerViStreaming,
+    /// Commercial-safe MIT pipeline using Whisper Small multilingual configured for Vietnamese.
     MitMoonshineStreaming,
-    /// Commercial-safe 2-pass MIT pipeline combining Moonshine partial drafts with Whisper Turbo finalization.
+    /// Commercial-safe 2-pass MIT pipeline combining Whisper Small drafts with Whisper Turbo finalization.
     MitMoonshinePlusWhisperTurbo,
-    /// Opt-in non-commercial community pipeline requiring explicit license acceptance.
+    /// Opt-in 2-pass Vietnamese pipeline combining Zipformer streaming drafts with Moonshine Base finalization.
     OptInNonCommercialZipformerMoonshine,
 }
 

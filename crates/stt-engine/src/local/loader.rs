@@ -18,8 +18,11 @@ use super::pipeline::BackendPair;
 const DEFAULT_NUM_THREADS: i32 = 2;
 
 pub(super) fn check_license_gate(cfg: &SttSessionConfig) -> Result<(), SttError> {
-    if cfg.vi_pipeline == VietnameseLocalPipeline::OptInNonCommercialZipformerMoonshine
-        && !cfg.non_commercial_license_accepted
+    if matches!(
+        cfg.vi_pipeline,
+        VietnameseLocalPipeline::ZipformerViStreaming
+            | VietnameseLocalPipeline::OptInNonCommercialZipformerMoonshine
+    ) && !cfg.non_commercial_license_accepted
     {
         return Err(SttError::LicenseNotAccepted {
             model_id: "zipformer-30m-rnnt-streaming-6000h".to_string(),
@@ -50,6 +53,30 @@ pub(super) fn load_backends_from_config(cfg: &SttSessionConfig) -> Result<Backen
 
     match cfg.language {
         LanguageMode::Vietnamese => match cfg.vi_pipeline {
+            VietnameseLocalPipeline::MoonshineBaseVi => {
+                let dir = validate_manifest_model("moonshine-base-vi", &cfg.models_dir, accepted)?;
+                let pass1: Arc<dyn LocalAsrBackend> =
+                    Arc::new(SherpaMoonshineV2Backend::from_model_dir(
+                        &dir,
+                        "moonshine-base-vi",
+                        DEFAULT_NUM_THREADS,
+                    )?);
+                Ok(BackendPair { pass1, pass2: None })
+            }
+            VietnameseLocalPipeline::ZipformerViStreaming => {
+                let dir = validate_manifest_model(
+                    "zipformer-30m-rnnt-streaming-6000h",
+                    &cfg.models_dir,
+                    accepted,
+                )?;
+                let pass1: Arc<dyn LocalAsrBackend> =
+                    Arc::new(SherpaZipformerStreamingBackend::from_model_dir(
+                        &dir,
+                        "zipformer-30m-rnnt-vi",
+                        DEFAULT_NUM_THREADS,
+                    )?);
+                Ok(BackendPair { pass1, pass2: None })
+            }
             VietnameseLocalPipeline::MitMoonshineStreaming => {
                 let dir = validate_manifest_model("whisper-small-vi", &cfg.models_dir, accepted)?;
                 let pass1: Arc<dyn LocalAsrBackend> =

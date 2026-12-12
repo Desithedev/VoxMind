@@ -70,7 +70,7 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliLang::Vi)]
         lang: CliLang,
         /// Local Vietnamese ASR pipeline selection.
-        #[arg(long, value_enum, default_value_t = CliPipeline::MitMoonshine)]
+        #[arg(long, value_enum, default_value_t = CliPipeline::MoonshineBaseVi)]
         pipeline: CliPipeline,
         /// Explicit acceptance required when selecting an opt-in non-commercial pipeline.
         #[arg(long, default_value_t = false)]
@@ -130,6 +130,10 @@ impl From<CliLang> for LanguageMode {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPipeline {
+    #[value(name = "moonshine-base-vi")]
+    MoonshineBaseVi,
+    #[value(name = "zipformer-streaming")]
+    ZipformerStreaming,
     #[value(name = "mit-moonshine")]
     MitMoonshine,
     #[value(name = "mit-2pass")]
@@ -141,6 +145,8 @@ enum CliPipeline {
 impl From<CliPipeline> for VietnameseLocalPipeline {
     fn from(value: CliPipeline) -> Self {
         match value {
+            CliPipeline::MoonshineBaseVi => Self::MoonshineBaseVi,
+            CliPipeline::ZipformerStreaming => Self::ZipformerViStreaming,
             CliPipeline::MitMoonshine => Self::MitMoonshineStreaming,
             CliPipeline::Mit2Pass => Self::MitMoonshinePlusWhisperTurbo,
             CliPipeline::OptinZipformer => Self::OptInNonCommercialZipformerMoonshine,

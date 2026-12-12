@@ -2289,9 +2289,9 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
     );
     served_files.insert("/whisper-small-vi/tokens.txt".to_owned(), tok_bytes.clone());
 
-    // Non-commercial opt-in model: zipformer-30m-rnnt-streaming-6000h (4 files)
+    // Non-commercial opt-in model: zipformer-30m-rnnt-streaming-6000h (4 files, int8)
     served_files.insert(
-        "/zipformer-30m-rnnt-streaming-6000h/encoder.onnx".to_owned(),
+        "/zipformer-30m-rnnt-streaming-6000h/encoder.int8.onnx".to_owned(),
         b"zipformer-enc".to_vec(),
     );
     served_files.insert(
@@ -2299,7 +2299,7 @@ async fn test_model_manager_ipc_download_verify_delete_and_license_gate() {
         b"zipformer-dec".to_vec(),
     );
     served_files.insert(
-        "/zipformer-30m-rnnt-streaming-6000h/joiner.onnx".to_owned(),
+        "/zipformer-30m-rnnt-streaming-6000h/joiner.int8.onnx".to_owned(),
         b"zipformer-join".to_vec(),
     );
     served_files.insert(

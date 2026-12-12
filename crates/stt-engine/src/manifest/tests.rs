@@ -27,15 +27,13 @@ fn default_manifest_separates_mit_and_opt_in_entries() {
         mit_ids,
         vec![
             "silero-vad",
+            "moonshine-base-vi",
             "whisper-small-vi",
             "whisper-small-en",
             "whisper-large-v3-turbo-int8"
         ]
     );
-    assert_eq!(
-        opt_in_ids,
-        vec!["zipformer-30m-rnnt-streaming-6000h", "moonshine-base-vi"]
-    );
+    assert_eq!(opt_in_ids, vec!["zipformer-30m-rnnt-streaming-6000h"]);
 }
 
 #[test]
@@ -108,6 +106,20 @@ fn manifest_urls_and_required_model_ids_match_pipelines() {
         }
     }
 
+    assert_eq!(
+        required_model_ids_for_config(
+            LanguageMode::Vietnamese,
+            VietnameseLocalPipeline::MoonshineBaseVi
+        ),
+        vec!["silero-vad", "moonshine-base-vi"]
+    );
+    assert_eq!(
+        required_model_ids_for_config(
+            LanguageMode::Vietnamese,
+            VietnameseLocalPipeline::ZipformerViStreaming
+        ),
+        vec!["silero-vad", "zipformer-30m-rnnt-streaming-6000h"]
+    );
     assert_eq!(
         required_model_ids_for_config(
             LanguageMode::Vietnamese,

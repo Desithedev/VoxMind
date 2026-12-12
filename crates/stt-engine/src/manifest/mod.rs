@@ -33,14 +33,14 @@ impl ModelLicense {
         match self {
             Self::Mit => "MIT",
             Self::CcByNcNd40 => "CC-BY-NC-ND-4.0 (NON-COMMERCIAL)",
-            Self::MoonshineCommunityLicense => "Moonshine Community License (NON-COMMERCIAL)",
+            Self::MoonshineCommunityLicense => "Moonshine Community License (<$1M/yr)",
         }
     }
 
-    /// Returns `true` when explicit user acceptance is required before loading the model.
+    /// Returns `true` when explicit non-commercial acceptance is required before downloading/loading.
     #[must_use]
     pub const fn is_non_commercial(&self) -> bool {
-        !matches!(self, Self::Mit)
+        matches!(self, Self::CcByNcNd40)
     }
 }
 
@@ -101,6 +101,35 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
                 download_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx".to_string(),
                 sha256: None,
             }],
+        },
+        ModelManifestEntry {
+            id: "moonshine-base-vi".to_string(),
+            display_name: "Moonshine Base (Vietnamese) int8".to_string(),
+            license: ModelLicense::MoonshineCommunityLicense,
+            is_opt_in_non_commercial: false,
+            description:
+                "Default native local Vietnamese ASR (quantized .ort via official sherpa-onnx; Moonshine Community License)"
+                    .to_string(),
+            approx_size_bytes: 135_000_000,
+            source_repo: "csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27"
+                .to_string(),
+            files: vec![
+                ModelFileSpec {
+                    relative_path: "encoder_model.ort".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/encoder_model.ort".to_string(),
+                    sha256: None,
+                },
+                ModelFileSpec {
+                    relative_path: "decoder_model_merged.ort".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/decoder_model_merged.ort".to_string(),
+                    sha256: None,
+                },
+                ModelFileSpec {
+                    relative_path: "tokens.txt".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/tokens.txt".to_string(),
+                    sha256: None,
+                },
+            ],
         },
         ModelManifestEntry {
             id: "whisper-small-vi".to_string(),
@@ -186,61 +215,33 @@ pub fn default_model_manifest() -> Vec<ModelManifestEntry> {
         },
         ModelManifestEntry {
             id: "zipformer-30m-rnnt-streaming-6000h".to_string(),
-            display_name: "Zipformer 30M RNNT Streaming Vietnamese (6000h)".to_string(),
+            display_name: "Zipformer Vietnamese Streaming (6000h int8)".to_string(),
             license: ModelLicense::CcByNcNd40,
             is_opt_in_non_commercial: true,
             description:
-                "Opt-in personal/non-commercial Vietnamese streaming transducer (CC-BY-NC-ND-4.0)"
+                "Realtime streaming Vietnamese RNNT transducer from hynt/Zipformer-30M-RNNT-Streaming-6000h (int8 ONNX, CC-BY-NC-ND-4.0)"
                     .to_string(),
-            approx_size_bytes: 120_000_000,
+            approx_size_bytes: 34_000_000,
             source_repo: "hynt/Zipformer-30M-RNNT-Streaming-6000h".to_string(),
             files: vec![
                 ModelFileSpec {
-                    relative_path: "encoder.onnx".to_string(),
-                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/encoder.onnx".to_string(),
+                    relative_path: "encoder.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/resolve/main/encoder.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "decoder.onnx".to_string(),
-                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/decoder.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/resolve/main/decoder.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
-                    relative_path: "joiner.onnx".to_string(),
-                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/joiner.onnx".to_string(),
-                    sha256: None,
-                },
-                ModelFileSpec {
-                    relative_path: "tokens.txt".to_string(),
-                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-2026-02-09/resolve/main/tokens.txt".to_string(),
-                    sha256: None,
-                },
-            ],
-        },
-        ModelManifestEntry {
-            id: "moonshine-base-vi".to_string(),
-            display_name: "Moonshine Base Vietnamese".to_string(),
-            license: ModelLicense::MoonshineCommunityLicense,
-            is_opt_in_non_commercial: true,
-            description:
-                "Opt-in Vietnamese model under Moonshine Community License (non-commercial / <$1M)"
-                    .to_string(),
-            approx_size_bytes: 190_000_000,
-            source_repo: "moonshine-ai/moonshine-base-vi".to_string(),
-            files: vec![
-                ModelFileSpec {
-                    relative_path: "encoder_model.ort".to_string(),
-                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/encoder_model.ort".to_string(),
-                    sha256: None,
-                },
-                ModelFileSpec {
-                    relative_path: "decoder_model_merged.ort".to_string(),
-                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/decoder_model_merged.ort".to_string(),
+                    relative_path: "joiner.int8.onnx".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/resolve/main/joiner.int8.onnx".to_string(),
                     sha256: None,
                 },
                 ModelFileSpec {
                     relative_path: "tokens.txt".to_string(),
-                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-vi-quantized-2026-02-27/resolve/main/tokens.txt".to_string(),
+                    download_url: "https://huggingface.co/csukuangfj2/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/resolve/main/tokens.txt".to_string(),
                     sha256: None,
                 },
             ],
@@ -257,6 +258,12 @@ pub fn required_model_ids_for_config(
 ) -> Vec<&'static str> {
     match language {
         LanguageMode::Vietnamese => match vi_pipeline {
+            VietnameseLocalPipeline::MoonshineBaseVi => {
+                vec!["silero-vad", "moonshine-base-vi"]
+            }
+            VietnameseLocalPipeline::ZipformerViStreaming => {
+                vec!["silero-vad", "zipformer-30m-rnnt-streaming-6000h"]
+            }
             VietnameseLocalPipeline::MitMoonshineStreaming => {
                 vec!["silero-vad", "whisper-small-vi"]
             }

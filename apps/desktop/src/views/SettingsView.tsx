@@ -455,14 +455,20 @@ export function SettingsView() {
                   })
                 }
               >
+                <option value="moonshine_base_vi">
+                  Mặc định: Moonshine Base (Vietnamese)
+                </option>
+                <option value="zipformer_vi_streaming">
+                  Streaming realtime: Zipformer Vietnamese (6000h)
+                </option>
+                <option value="opt_in_non_commercial_zipformer_moonshine">
+                  2-Pass Tiếng Việt: Zipformer + Moonshine Base
+                </option>
                 <option value="mit_moonshine_streaming">
-                  MIT Mặc định: Whisper Small (Tiếng Việt)
+                  MIT: Whisper Small (Tiếng Việt)
                 </option>
                 <option value="mit_moonshine_plus_whisper_turbo">
                   MIT 2-Pass: Whisper Small + Whisper Turbo
-                </option>
-                <option value="opt_in_non_commercial_zipformer_moonshine">
-                  Opt-In: Zipformer 30M + Moonshine Base VI
                 </option>
               </select>
             </label>

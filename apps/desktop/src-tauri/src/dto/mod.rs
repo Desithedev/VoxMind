@@ -49,7 +49,7 @@ mod tests {
                 stt_mode: SttMode::Local,
                 cloud_stt_provider: CloudSttProviderKind::DeepgramNova,
                 language_mode: LanguageMode::Vietnamese,
-                vi_pipeline: VietnameseLocalPipeline::MitMoonshineStreaming,
+                vi_pipeline: VietnameseLocalPipeline::MoonshineBaseVi,
                 non_commercial_license_accepted: false,
                 selected_input_device_id: None,
                 selected_output_device_id: None,

@@ -64,6 +64,10 @@ export function requiredModelIdsForConfig(
   switch (language) {
     case "vietnamese":
       switch (viPipeline) {
+        case "moonshine_base_vi":
+          return ["silero-vad", "moonshine-base-vi"];
+        case "zipformer_vi_streaming":
+          return ["silero-vad", "zipformer-30m-rnnt-streaming-6000h"];
         case "mit_moonshine_streaming":
           return ["silero-vad", "whisper-small-vi"];
         case "mit_moonshine_plus_whisper_turbo":
@@ -77,7 +81,7 @@ export function requiredModelIdsForConfig(
     case "bilingual":
       return ["silero-vad", "whisper-large-v3-turbo-int8"];
   }
-  return ["silero-vad", "whisper-small-vi"];
+  return ["silero-vad", "moonshine-base-vi"];
 }
 
 /** Returns a live STT engine badge label, distinguishing Cloud->Local failover. */

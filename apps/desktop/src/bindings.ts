@@ -1161,13 +1161,17 @@ export type UpsertWebhookInput = {
 	secret: string | null,
 };
 
-/**  Local Vietnamese ASR pipeline choice, separating MIT defaults from opt-in non-commercial models. */
+/**  Local Vietnamese ASR pipeline choice, with Moonshine Base Vietnamese as default and Zipformer streaming opt-in. */
 export type VietnameseLocalPipeline = 
-/**  Commercial-safe MIT default using streaming Moonshine Tiny Vietnamese. */
+/**  Default native local Vietnamese pipeline using quantized Moonshine Base Vietnamese. */
+"moonshine_base_vi" | 
+/**  Opt-in realtime streaming Vietnamese transducer (`Zipformer-30M-RNNT-Streaming-6000h`, CC-BY-NC-ND-4.0). */
+"zipformer_vi_streaming" | 
+/**  Commercial-safe MIT pipeline using Whisper Small multilingual configured for Vietnamese. */
 "mit_moonshine_streaming" | 
-/**  Commercial-safe 2-pass MIT pipeline combining Moonshine partial drafts with Whisper Turbo finalization. */
+/**  Commercial-safe 2-pass MIT pipeline combining Whisper Small drafts with Whisper Turbo finalization. */
 "mit_moonshine_plus_whisper_turbo" | 
-/**  Opt-in non-commercial community pipeline requiring explicit license acceptance. */
+/**  Opt-in 2-pass Vietnamese pipeline combining Zipformer streaming drafts with Moonshine Base finalization. */
 "opt_in_non_commercial_zipformer_moonshine";
 
 /**  Delivery status of a queued webhook outbox job. */
